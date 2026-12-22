@@ -1,0 +1,779 @@
+"""`/api/v1` Property Passport, Notifications & Operational Reports routers.
+
+Strictly excludes rental income, rent collection, payment tracking, and accounting.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import MaintenanceRequest, Property, User
+from app.owner_manager_deps import (
+    assert_property_access,
+    get_accessible_property_ids,
+    get_or_create_notification_prefs,
+    get_portal_user,
+    normalize_tier,
+    paginate_items,
+    require_canonical_roles,
+)
+from app.owner_manager_models import (
+    ComplaintMeta,
+    InspectionRecord,
+    MaintenanceRecord,
+    ManagerAssignment,
+    Notification,
+    PropertyAsset,
+    PropertyDocument,
+    RepairJob,
+    utc_now,
+)
+from app.routers.owner_portal import serialize_property_summary
+from app.schemas_portal import (
+    InspectionRecordCreateIn,
+    InspectionRecordUpdateIn,
+    MaintenanceRecordCreateIn,
+    NotificationPreferencesUpdateIn,
+    PropertyAssetCreateIn,
+    PropertyAssetUpdateIn,
+    PropertyDocumentCreateIn,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["Property Passport, Notifications & Reports"])
+
+_ALLOWED_DOC_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".docx", ".xlsx"}
+
+
+def _serialize_asset(a: PropertyAsset) -> Dict[str, Any]:
+    return {
+        "id": a.id,
+        "property_id": a.property_id,
+        "unit_id": a.unit_id,
+        "name": a.name,
+        "category": a.category,
+        "manufacturer": a.manufacturer,
+        "model": a.model,
+        "serial_number": a.serial_number,
+        "installation_date": a.installation_date,
+        "warranty_expiry": a.warranty_expiry,
+        "warranty_provider": a.warranty_provider,
+        "last_maintenance_date": a.last_maintenance_date,
+        "condition": a.condition,
+        "notes": a.notes,
+    }
+
+
+def _serialize_maint_record(r: MaintenanceRecord) -> Dict[str, Any]:
+    return {
+        "id": r.id,
+        "property_id": r.property_id,
+        "unit_id": r.unit_id,
+        "asset_id": r.asset_id,
+        "booking_id": r.booking_id,
+        "repair_job_id": r.repair_job_id,
+        "record_type": r.record_type,
+        "category": r.category,
+        "title": r.title,
+        "description": r.description,
+        "performed_by": r.performed_by,
+        "performed_at": r.performed_at,
+        "verification_status": r.verification_status,
+    }
+
+
+def _serialize_inspection(i: InspectionRecord) -> Dict[str, Any]:
+    return {
+        "id": i.id,
+        "property_id": i.property_id,
+        "asset_id": i.asset_id,
+        "title": i.title,
+        "inspection_type": i.inspection_type,
+        "inspector_name": i.inspector_name,
+        "status": i.status,
+        "scheduled_date": i.scheduled_date,
+        "completed_date": i.completed_date,
+        "next_due_date": i.next_due_date,
+        "findings": i.findings,
+    }
+
+
+def _serialize_document(d: PropertyDocument) -> Dict[str, Any]:
+    return {
+        "id": d.id,
+        "property_id": d.property_id,
+        "asset_id": d.asset_id,
+        "approval_id": d.approval_id,
+        "title": d.title,
+        "doc_type": d.doc_type,
+        "filename": d.filename,
+        "mime_type": d.mime_type,
+        "size_bytes": d.size_bytes,
+        "expires_at": d.expires_at,
+        "created_at": d.created_at,
+    }
+
+
+def _serialize_notification(n: Notification) -> Dict[str, Any]:
+    return {
+        "id": n.id,
+        "title": n.title,
+        "message": n.message,
+        "type": n.type,
+        "event_key": n.event_key,
+        "entity_type": n.entity_type,
+        "entity_id": n.entity_id,
+        "read": bool(n.is_read),
+        "read_at": n.read_at,
+        "created_at": n.created_at,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Property Passport / Property Memory
+# ---------------------------------------------------------------------------
+
+@router.get("/properties/{property_id}/passport")
+def get_property_passport(
+    property_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    prop = assert_property_access(db, user, property_id)
+    assets = (
+        db.query(PropertyAsset)
+        .filter(PropertyAsset.property_id == property_id)
+        .order_by(PropertyAsset.name.asc())
+        .all()
+    )
+    records = (
+        db.query(MaintenanceRecord)
+        .filter(MaintenanceRecord.property_id == property_id)
+        .order_by(MaintenanceRecord.performed_at.desc())
+        .all()
+    )
+    inspections = (
+        db.query(InspectionRecord)
+        .filter(InspectionRecord.property_id == property_id)
+        .order_by(InspectionRecord.scheduled_date.desc(), InspectionRecord.id.desc())
+        .all()
+    )
+    documents = (
+        db.query(PropertyDocument)
+        .filter(PropertyDocument.property_id == property_id)
+        .order_by(PropertyDocument.created_at.desc())
+        .all()
+    )
+    return {
+        "property": serialize_property_summary(db, prop),
+        "assets": [_serialize_asset(a) for a in assets],
+        "maintenance_records": [_serialize_maint_record(r) for r in records],
+        "inspections": [_serialize_inspection(i) for i in inspections],
+        "documents": [_serialize_document(d) for d in documents],
+    }
+
+
+@router.get("/properties/{property_id}/assets")
+def list_property_assets(
+    property_id: int,
+    category: Optional[str] = None,
+    condition: Optional[str] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    q = db.query(PropertyAsset).filter(PropertyAsset.property_id == property_id)
+    if category:
+        q = q.filter(PropertyAsset.category == category)
+    if condition:
+        q = q.filter(PropertyAsset.condition == condition)
+    rows = q.order_by(PropertyAsset.name.asc()).all()
+    return paginate_items([_serialize_asset(a) for a in rows], page, page_size)
+
+
+@router.post("/properties/{property_id}/assets", status_code=201)
+def create_property_asset(
+    property_id: int,
+    data: PropertyAssetCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    asset = PropertyAsset(
+        property_id=property_id,
+        unit_id=data.unit_id,
+        name=data.name.strip(),
+        category=data.category.strip(),
+        manufacturer=(data.manufacturer or "").strip() or None,
+        model=(data.model or "").strip() or None,
+        serial_number=(data.serial_number or "").strip() or None,
+        installation_date=data.installation_date,
+        warranty_expiry=data.warranty_expiry,
+        warranty_provider=(data.warranty_provider or "").strip() or None,
+        last_maintenance_date=data.last_maintenance_date,
+        condition=data.condition,
+        notes=(data.notes or "").strip() or None,
+    )
+    db.add(asset)
+    db.commit()
+    db.refresh(asset)
+    return _serialize_asset(asset)
+
+
+@router.patch("/assets/{asset_id}")
+def update_property_asset(
+    asset_id: int,
+    data: PropertyAssetUpdateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    asset = db.get(PropertyAsset, asset_id)
+    if not asset:
+        raise HTTPException(404, "Asset not found")
+    assert_property_access(db, user, asset.property_id)
+    for field in (
+        "name",
+        "category",
+        "manufacturer",
+        "model",
+        "serial_number",
+        "warranty_expiry",
+        "warranty_provider",
+        "last_maintenance_date",
+        "condition",
+        "notes",
+    ):
+        val = getattr(data, field)
+        if val is not None:
+            setattr(asset, field, val.strip() if isinstance(val, str) else val)
+    db.commit()
+    db.refresh(asset)
+    return _serialize_asset(asset)
+
+
+@router.get("/properties/{property_id}/maintenance-history")
+def list_maintenance_history(
+    property_id: int,
+    asset_id: Optional[int] = None,
+    record_type: Optional[str] = None,
+    category: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    q = db.query(MaintenanceRecord).filter(MaintenanceRecord.property_id == property_id)
+    if asset_id is not None:
+        q = q.filter(MaintenanceRecord.asset_id == asset_id)
+    if record_type:
+        q = q.filter(MaintenanceRecord.record_type == record_type)
+    if category:
+        q = q.filter(MaintenanceRecord.category == category)
+    rows = q.order_by(MaintenanceRecord.performed_at.desc()).all()
+    if date_from:
+        rows = [r for r in rows if r.performed_at.date() >= date_from]
+    if date_to:
+        rows = [r for r in rows if r.performed_at.date() <= date_to]
+    return paginate_items([_serialize_maint_record(r) for r in rows], page, page_size)
+
+
+@router.post("/properties/{property_id}/maintenance-history", status_code=201)
+def create_maintenance_record(
+    property_id: int,
+    data: MaintenanceRecordCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    rec = MaintenanceRecord(
+        property_id=property_id,
+        unit_id=data.unit_id,
+        asset_id=data.asset_id,
+        booking_id=data.booking_id,
+        repair_job_id=data.repair_job_id,
+        record_type=data.record_type,
+        category=data.category.strip(),
+        title=data.title.strip(),
+        description=(data.description or "").strip() or None,
+        performed_by=(data.performed_by or "").strip() or None,
+        performed_at=data.performed_at or utc_now(),
+        verification_status=data.verification_status,
+        created_by_user_id=user.id,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return _serialize_maint_record(rec)
+
+
+@router.get("/properties/{property_id}/inspections")
+def list_property_inspections(
+    property_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    rows = (
+        db.query(InspectionRecord)
+        .filter(InspectionRecord.property_id == property_id)
+        .order_by(InspectionRecord.scheduled_date.desc(), InspectionRecord.id.desc())
+        .all()
+    )
+    return paginate_items([_serialize_inspection(i) for i in rows], page, page_size)
+
+
+@router.post("/properties/{property_id}/inspections", status_code=201)
+def create_property_inspection(
+    property_id: int,
+    data: InspectionRecordCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    row = InspectionRecord(
+        property_id=property_id,
+        asset_id=data.asset_id,
+        title=data.title.strip(),
+        inspection_type=data.inspection_type,
+        inspector_name=(data.inspector_name or "").strip() or None,
+        status=data.status,
+        scheduled_date=data.scheduled_date,
+        completed_date=data.completed_date,
+        next_due_date=data.next_due_date,
+        findings=(data.findings or "").strip() or None,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _serialize_inspection(row)
+
+
+@router.patch("/inspections/{inspection_id}")
+def update_property_inspection(
+    inspection_id: int,
+    data: InspectionRecordUpdateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    row = db.get(InspectionRecord, inspection_id)
+    if not row:
+        raise HTTPException(404, "Inspection record not found")
+    assert_property_access(db, user, row.property_id)
+    for field in ("status", "inspector_name", "completed_date", "next_due_date", "findings"):
+        val = getattr(data, field)
+        if val is not None:
+            setattr(row, field, val.strip() if isinstance(val, str) else val)
+    db.commit()
+    db.refresh(row)
+    return _serialize_inspection(row)
+
+
+@router.get("/properties/{property_id}/documents")
+def list_property_documents(
+    property_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    rows = (
+        db.query(PropertyDocument)
+        .filter(PropertyDocument.property_id == property_id)
+        .order_by(PropertyDocument.created_at.desc())
+        .all()
+    )
+    return paginate_items([_serialize_document(d) for d in rows], page, page_size)
+
+
+@router.post("/properties/{property_id}/documents", status_code=201)
+def create_property_document(
+    property_id: int,
+    data: PropertyDocumentCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    assert_property_access(db, user, property_id)
+    ext = Path(data.filename).suffix.lower()
+    if ext not in _ALLOWED_DOC_EXTS:
+        raise HTTPException(400, f"Unsupported document extension: {ext}")
+    safe_name = Path(data.filename).name
+    doc = PropertyDocument(
+        property_id=property_id,
+        asset_id=data.asset_id,
+        approval_id=data.approval_id,
+        title=data.title.strip(),
+        doc_type=data.doc_type,
+        filename=safe_name,
+        mime_type=data.mime_type,
+        size_bytes=data.size_bytes,
+        uploaded_by_user_id=user.id,
+        expires_at=data.expires_at,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    return _serialize_document(doc)
+
+
+# ---------------------------------------------------------------------------
+# Notifications & Preferences
+# ---------------------------------------------------------------------------
+
+@router.get("/notifications")
+def list_notifications(
+    unread_only: bool = False,
+    notif_type: Optional[str] = Query(default=None, alias="type"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    q = db.query(Notification).filter(Notification.user_id == user.id)
+    if unread_only:
+        q = q.filter(Notification.is_read.is_(False))
+    if notif_type:
+        q = q.filter(Notification.type == notif_type)
+    rows = q.order_by(Notification.created_at.desc(), Notification.id.desc()).all()
+    return paginate_items([_serialize_notification(n) for n in rows], page, page_size)
+
+
+@router.patch("/notifications/{notification_id}/read")
+def mark_notification_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    notif = db.get(Notification, notification_id)
+    if not notif or notif.user_id != user.id:
+        raise HTTPException(404, "Notification not found")
+    notif.is_read = True
+    notif.read_at = utc_now()
+    db.commit()
+    db.refresh(notif)
+    return _serialize_notification(notif)
+
+
+@router.post("/notifications/read-all")
+def mark_all_notifications_read(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    now = utc_now()
+    rows = (
+        db.query(Notification)
+        .filter(Notification.user_id == user.id, Notification.is_read.is_(False))
+        .all()
+    )
+    for row in rows:
+        row.is_read = True
+        row.read_at = now
+    db.commit()
+    return {"ok": True, "marked_count": len(rows)}
+
+
+@router.get("/notifications/preferences")
+def get_notification_preferences(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    prefs = get_or_create_notification_prefs(db, user.id)
+    db.commit()
+    return {
+        "critical_sms_alerts": bool(prefs.critical_sms_alerts),
+        "approval_email_alerts": bool(prefs.approval_email_alerts),
+        "weekly_digest": bool(prefs.weekly_digest),
+        "ai_predictive_alerts": bool(prefs.ai_predictive_alerts),
+        "repair_completion_alerts": bool(prefs.repair_completion_alerts),
+        "manager_activity_alerts": bool(prefs.manager_activity_alerts),
+        "new_complaint_alerts": bool(prefs.new_complaint_alerts),
+        "ai_assessment_alerts": bool(prefs.ai_assessment_alerts),
+        "technician_updates": bool(prefs.technician_updates),
+    }
+
+
+@router.patch("/notifications/preferences")
+def update_notification_preferences(
+    data: NotificationPreferencesUpdateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    prefs = get_or_create_notification_prefs(db, user.id)
+    for field in (
+        "critical_sms_alerts",
+        "approval_email_alerts",
+        "weekly_digest",
+        "ai_predictive_alerts",
+        "repair_completion_alerts",
+        "manager_activity_alerts",
+        "new_complaint_alerts",
+        "ai_assessment_alerts",
+        "technician_updates",
+    ):
+        val = getattr(data, field)
+        if val is not None:
+            setattr(prefs, field, val)
+    db.commit()
+    return get_notification_preferences(db=db, user=user)
+
+
+# ---------------------------------------------------------------------------
+# Operational Reports (ZERO rental / income / financial fields)
+# ---------------------------------------------------------------------------
+
+def _resolve_report_properties(
+    db: Session, user: User, property_id: Optional[int]
+) -> List[Property]:
+    if property_id is not None:
+        return [assert_property_access(db, user, property_id)]
+    accessible = get_accessible_property_ids(db, user)
+    if accessible is not None:
+        if not accessible:
+            return []
+        return db.query(Property).filter(Property.id.in_(accessible)).all()
+    return db.query(Property).all()
+
+
+@router.get("/reports/property-health")
+def report_property_health(
+    property_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    props = _resolve_report_properties(db, user, property_id)
+    summaries = [serialize_property_summary(db, p) for p in props]
+    avg = (
+        round(sum(s["health_score"] for s in summaries) / len(summaries))
+        if summaries
+        else 0
+    )
+    return {
+        "average_health_score": avg,
+        "properties": [
+            {
+                "property_id": s["id"],
+                "property_name": s["title"],
+                "health_score": s["health_score"],
+                "risk_level": s["risk_level"],
+                "maintenance_status": s["maintenance_status"],
+                "open_complaints": s["open_complaints_count"],
+                "critical_open": s["critical_complaints_count"],
+            }
+            for s in summaries
+        ],
+    }
+
+
+@router.get("/reports/complaints")
+def report_complaints(
+    property_id: Optional[int] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    props = _resolve_report_properties(db, user, property_id)
+    p_ids = [p.id for p in props]
+    p_names = {p.id: p.title for p in props}
+    bookings = (
+        db.query(MaintenanceRequest).filter(MaintenanceRequest.property_id.in_(p_ids)).all()
+        if p_ids
+        else []
+    )
+    if date_from:
+        bookings = [b for b in bookings if b.created_at.date() >= date_from]
+    if date_to:
+        bookings = [b for b in bookings if b.created_at.date() <= date_to]
+
+    meta_map = (
+        {
+            m.booking_id: m
+            for m in db.query(ComplaintMeta)
+            .filter(ComplaintMeta.booking_id.in_([b.id for b in bookings]))
+            .all()
+        }
+        if bookings
+        else {}
+    )
+    by_tier = {"tier_1": 0, "tier_2": 0, "tier_3": 0, "unclassified": 0}
+    by_category: Dict[str, int] = {}
+    by_property: Dict[int, int] = {}
+    cluster_counts: Dict[tuple, int] = {}
+    for b in bookings:
+        meta = meta_map.get(b.id)
+        tier = normalize_tier(meta.tier) if meta else None
+        by_tier[tier if tier in ("tier_1", "tier_2", "tier_3") else "unclassified"] += 1
+        cat = meta.category if meta else b.service_type
+        by_category[cat] = by_category.get(cat, 0) + 1
+        if b.property_id is not None:
+            by_property[b.property_id] = by_property.get(b.property_id, 0) + 1
+            key = (b.property_id, cat)
+            cluster_counts[key] = cluster_counts.get(key, 0) + 1
+
+    repeated = [
+        {
+            "property_id": pid,
+            "property_name": p_names.get(pid),
+            "category": cat,
+            "count": count,
+        }
+        for (pid, cat), count in cluster_counts.items()
+        if count >= 2
+    ]
+    repeated.sort(key=lambda r: r["count"], reverse=True)
+
+    return {
+        "total_complaints": len(bookings),
+        "by_tier": by_tier,
+        "by_category": [{"category": k, "count": v} for k, v in sorted(by_category.items())],
+        "by_property": [
+            {"property_id": pid, "property_name": p_names.get(pid), "count": cnt}
+            for pid, cnt in by_property.items()
+        ],
+        "repeated_patterns": repeated,
+    }
+
+
+@router.get("/reports/maintenance-trends")
+def report_maintenance_trends(
+    property_id: Optional[int] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    props = _resolve_report_properties(db, user, property_id)
+    p_ids = [p.id for p in props]
+    records = (
+        db.query(MaintenanceRecord).filter(MaintenanceRecord.property_id.in_(p_ids)).all()
+        if p_ids
+        else []
+    )
+    if date_from:
+        records = [r for r in records if r.performed_at.date() >= date_from]
+    if date_to:
+        records = [r for r in records if r.performed_at.date() <= date_to]
+
+    months: Dict[str, Dict[str, Any]] = {}
+    for rec in records:
+        key = rec.performed_at.strftime("%Y-%m")
+        bucket = months.setdefault(
+            key, {"month": key, "preventive": 0, "reactive": 0, "completed": 0}
+        )
+        if rec.record_type == "preventive":
+            bucket["preventive"] += 1
+        else:
+            bucket["reactive"] += 1
+        bucket["completed"] += 1
+
+    return {"months": sorted(months.values(), key=lambda m: m["month"])}
+
+
+@router.get("/reports/repair-performance")
+def report_repair_performance(
+    property_id: Optional[int] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    props = _resolve_report_properties(db, user, property_id)
+    p_ids = [p.id for p in props]
+    jobs = (
+        db.query(RepairJob).filter(RepairJob.property_id.in_(p_ids)).all() if p_ids else []
+    )
+    if date_from:
+        jobs = [j for j in jobs if j.created_at.date() >= date_from]
+    if date_to:
+        jobs = [j for j in jobs if j.created_at.date() <= date_to]
+
+    total = len(jobs)
+    done_jobs = [j for j in jobs if j.status in ("completed", "verified")]
+    completion_rate = round((len(done_jobs) / total) * 100, 1) if total else 0.0
+
+    durations = [
+        (j.completed_at - j.created_at).total_seconds() / 3600.0
+        for j in done_jobs
+        if j.completed_at is not None
+    ]
+    avg_hours = round(sum(durations) / len(durations), 1) if durations else None
+
+    mgr_assigns = (
+        db.query(ManagerAssignment)
+        .filter(
+            ManagerAssignment.property_id.in_(p_ids),
+            ManagerAssignment.status == "active",
+        )
+        .all()
+        if p_ids
+        else []
+    )
+    mgr_activity: List[Dict[str, Any]] = []
+    seen_mgrs = set()
+    for a in mgr_assigns:
+        if a.manager_id in seen_mgrs:
+            continue
+        seen_mgrs.add(a.manager_id)
+        mgr = db.get(User, a.manager_id)
+        managed_pids = {x.property_id for x in mgr_assigns if x.manager_id == a.manager_id}
+        mgr_jobs = [j for j in jobs if j.property_id in managed_pids]
+        mgr_activity.append(
+            {
+                "manager_id": a.manager_id,
+                "manager_name": mgr.name if mgr else None,
+                "managed_properties_count": len(managed_pids),
+                "repairs_total": len(mgr_jobs),
+                "repairs_verified": sum(1 for j in mgr_jobs if j.status == "verified"),
+            }
+        )
+
+    return {
+        "total_repairs": total,
+        "completed_repairs": len(done_jobs),
+        "verified_repairs": sum(1 for j in jobs if j.status == "verified"),
+        "completion_rate_percent": completion_rate,
+        "avg_resolution_hours": avg_hours,
+        "manager_activity": mgr_activity,
+    }

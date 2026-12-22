@@ -1,0 +1,521 @@
+"""Additive SQLAlchemy models for Property Owner and Property Manager portals.
+
+Zero existing tables (`users`, `properties`, `units`, `leases`, `payments`,
+`maintenance_requests`, `ai_conversations`, `pro_profiles`, `job_extras`) are
+altered or dropped. No rental collection, rental income, or accounting fields
+are introduced in these portal tables.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from typing import Optional
+
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database import Base
+
+
+def utc_now() -> datetime:
+    """Return naive UTC timestamp compatible with MySQL DATETIME and SQLite."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------------------
+# 1. Extended User & Property / Unit Metadata
+# ---------------------------------------------------------------------------
+
+class UserPortalProfile(Base):
+    """Extended Owner & Manager metadata without altering the shared `users` table."""
+
+    __tablename__ = "user_portal_profiles"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    company_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    rera_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    specialization: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    certifications: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    bio: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, default="Dubai, UAE")
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Dubai")
+    # Owner maintenance authorization threshold (NOT rental finance)
+    approval_threshold_aed: Mapped[float] = mapped_column(Numeric(12, 2), default=5000.00)
+    managed_years: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class PropertyDetailMeta(Base):
+    """Operational & condition metadata extending `properties`."""
+
+    __tablename__ = "property_details"
+
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), primary_key=True
+    )
+    district: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    floors: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    total_units_override: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    year_built: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    total_area_sqft: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    makani_number: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    cooling_system: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    amc_status: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    maintenance_status: Mapped[str] = mapped_column(String(40), default="healthy")
+    health_score: Mapped[int] = mapped_column(Integer, default=100)
+    risk_level: Mapped[str] = mapped_column(String(20), default="low")
+    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class UnitDetailMeta(Base):
+    """Operational condition metadata extending `units`."""
+
+    __tablename__ = "unit_details"
+
+    unit_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="CASCADE"), primary_key=True
+    )
+    unit_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    condition: Mapped[str] = mapped_column(String(30), default="good")
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class TenantOccupancy(Base):
+    """Tracks unit occupancy history over time WITHOUT rent or payment data."""
+
+    __tablename__ = "tenant_occupancies"
+    __table_args__ = (
+        Index("ix_tenant_occ_prop_status", "property_id", "status"),
+        Index("ix_tenant_occ_unit_status", "unit_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    unit_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="CASCADE"), index=True
+    )
+    tenant_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active|ended|upcoming
+    move_in_date: Mapped[date] = mapped_column(Date)
+    move_out_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ---------------------------------------------------------------------------
+# 2. Immutable Multi-Owner / Multi-Manager Delegation History
+# ---------------------------------------------------------------------------
+
+class ManagerAssignment(Base):
+    """Append-only historical log of Property Owner -> Property Manager assignments.
+
+    Past rows are never overwritten or deleted when reassigning or removing.
+    One manager can actively manage properties belonging to multiple owners.
+    """
+
+    __tablename__ = "manager_assignments"
+    __table_args__ = (
+        Index("ix_mgr_assign_prop_status", "property_id", "status"),
+        Index("ix_mgr_assign_mgr_status", "manager_id", "status"),
+        Index("ix_mgr_assign_owner_status", "owner_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    manager_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
+    # invited | active | declined | ended | removed
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)
+    assigned_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    responded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    end_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ---------------------------------------------------------------------------
+# 3. Complaints, Notes, Repairs & Technician Assignments
+# ---------------------------------------------------------------------------
+
+class ComplaintMeta(Base):
+    """Unit link, AI tier snapshot, and safety lock metadata for `maintenance_requests`."""
+
+    __tablename__ = "complaint_meta"
+
+    booking_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="CASCADE"), primary_key=True
+    )
+    unit_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    category: Mapped[str] = mapped_column(String(60), default="General")
+    tier: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)
+    severity: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    is_emergency: Mapped[bool] = mapped_column(Boolean, default=False)
+    safety_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    workflow_status: Mapped[str] = mapped_column(String(40), default="submitted", index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class ComplaintNote(Base):
+    """Immutable operational notes posted on a complaint."""
+
+    __tablename__ = "complaint_notes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    booking_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="CASCADE"), index=True
+    )
+    author_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
+    author_role: Mapped[str] = mapped_column(String(40))
+    note: Mapped[str] = mapped_column(Text)
+    visibility: Mapped[str] = mapped_column(String(20), default="internal")  # internal|shared
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class RepairJob(Base):
+    """Operational repair lifecycle layered onto `maintenance_requests`."""
+
+    __tablename__ = "repair_jobs"
+    __table_args__ = (
+        Index("ix_repair_jobs_prop_status", "property_id", "status"),
+        Index("ix_repair_jobs_tech_status", "technician_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    booking_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="CASCADE"), unique=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    unit_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="SET NULL"), nullable=True
+    )
+    technician_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    priority: Mapped[str] = mapped_column(String(20), default="tier_3")  # tier_1|tier_2|tier_3
+    # awaiting_assignment|assigned|accepted|in_progress|waiting_for_approval|completed|
+    # awaiting_verification|verified|rework_required|cancelled
+    status: Mapped[str] = mapped_column(String(32), default="awaiting_assignment", index=True)
+    estimated_cost_aed: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    actual_cost_aed: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    technician_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    scheduled_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    verified_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    rework_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class RepairStatusEvent(Base):
+    """Append-only timeline of repair job transitions and rework rounds."""
+
+    __tablename__ = "repair_status_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repair_job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="CASCADE"), index=True
+    )
+    from_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(32))
+    actor_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    actor_role: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class TechnicianAssignment(Base):
+    """Append-only history of technician assignments per repair job."""
+
+    __tablename__ = "technician_assignments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repair_job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="CASCADE"), index=True
+    )
+    technician_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
+    assigned_by_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active|reassigned|released|completed
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Owner Approvals & Immutable Decision Audit Trail
+# ---------------------------------------------------------------------------
+
+class RepairApproval(Base):
+    """Owner authorization requests for major repairs and threshold-exceeding work.
+
+    Emergency Tier 1 life-safety actions never block waiting for approval rows.
+    """
+
+    __tablename__ = "repair_approvals"
+    __table_args__ = (
+        Index("ix_approvals_owner_status", "owner_id", "status"),
+        Index("ix_approvals_prop_status", "property_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="SET NULL"), nullable=True
+    )
+    repair_job_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    requested_by_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
+    request_type: Mapped[str] = mapped_column(String(60), default="major_repair_approval")
+    priority: Mapped[str] = mapped_column(String(20), default="tier_2")
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text)
+    estimated_amount_aed: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    is_emergency_post_review: Mapped[bool] = mapped_column(Boolean, default=False)
+    technician_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ai_recommendation: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # pending | more_info_requested | approved | rejected
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    decided_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    decision_comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class ApprovalEvent(Base):
+    """Immutable audit log of approval lifecycle events."""
+
+    __tablename__ = "approval_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    approval_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_approvals.id", ondelete="CASCADE"), index=True
+    )
+    # created | approved | rejected | more_info_requested | resubmitted
+    event_type: Mapped[str] = mapped_column(String(40))
+    actor_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
+    actor_role: Mapped[str] = mapped_column(String(40))
+    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ---------------------------------------------------------------------------
+# 5. Property Passport / Digital Maintenance Memory
+# ---------------------------------------------------------------------------
+
+class PropertyAsset(Base):
+    """Registered MEP and building assets tied to a property."""
+
+    __tablename__ = "property_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    unit_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="SET NULL"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(String(160))
+    category: Mapped[str] = mapped_column(String(60))
+    manufacturer: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    model: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    serial_number: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    installation_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    warranty_expiry: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    warranty_provider: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    last_maintenance_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    condition: Mapped[str] = mapped_column(String(30), default="good")  # good|fair|attention|critical
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class MaintenanceRecord(Base):
+    """Append-only Property Passport / Property Memory maintenance record."""
+
+    __tablename__ = "maintenance_records"
+    __table_args__ = (
+        Index("ix_maint_rec_prop_type", "property_id", "record_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    unit_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="SET NULL"), nullable=True
+    )
+    asset_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_assets.id", ondelete="SET NULL"), nullable=True
+    )
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="SET NULL"), nullable=True
+    )
+    repair_job_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    # preventive | corrective | inspection | emergency | verification
+    record_type: Mapped[str] = mapped_column(String(30), index=True)
+    category: Mapped[str] = mapped_column(String(60))
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    performed_by: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    performed_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    verification_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    created_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class InspectionRecord(Base):
+    """Statutory and preventive building inspection records."""
+
+    __tablename__ = "inspection_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    asset_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_assets.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    inspection_type: Mapped[str] = mapped_column(String(60), default="preventive")
+    inspector_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    # scheduled | passed | conditional | failed | cancelled
+    status: Mapped[str] = mapped_column(String(30), default="scheduled")
+    scheduled_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    completed_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    next_due_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    findings: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class PropertyDocument(Base):
+    """Document metadata for compliance certificates, AMC contracts, and quotes."""
+
+    __tablename__ = "property_documents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    asset_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_assets.id", ondelete="SET NULL"), nullable=True
+    )
+    approval_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("repair_approvals.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    doc_type: Mapped[str] = mapped_column(String(60), default="Other")
+    filename: Mapped[str] = mapped_column(String(255))
+    storage_key: Mapped[Optional[str]] = mapped_column(String(400), nullable=True)
+    mime_type: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    size_bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    uploaded_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    expires_at: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ---------------------------------------------------------------------------
+# 6. Notifications, Preferences & JWT Logout Revocation
+# ---------------------------------------------------------------------------
+
+class Notification(Base):
+    """User-scoped notification inbox for Owner, Manager, Tenant & Technician."""
+
+    __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_user_read", "user_id", "is_read"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    message: Mapped[str] = mapped_column(Text)
+    type: Mapped[str] = mapped_column(String(30), default="info")  # critical|warning|info|success
+    event_key: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    entity_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    entity_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class NotificationPreference(Base):
+    """Portal notification preferences stored per user."""
+
+    __tablename__ = "notification_preferences"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    critical_sms_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    approval_email_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    weekly_digest: Mapped[bool] = mapped_column(Boolean, default=True)
+    ai_predictive_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    repair_completion_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    manager_activity_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    new_complaint_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    ai_assessment_alerts: Mapped[bool] = mapped_column(Boolean, default=True)
+    technician_updates: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class RevokedToken(Base):
+    """Tracks explicitly logged-out JWT token JTIs for `/api/v1/auth/logout`."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    revoked_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)

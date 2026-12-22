@@ -8,12 +8,47 @@ from app.models import (User, Role, Property, PropertyStatus, Unit, Lease,
                         Payment, MaintenanceRequest)
 from app.schemas import (UserOut, UnitIn, UnitOut, LeaseIn, LeaseOut, PaymentOut,
                          MaintenanceIn, MaintenanceOut, AvailableJobOut, RatingIn)
-from app.deps import get_current_user, require_roles
+from app.deps import (
+    get_current_user,
+    get_provider_db_skills,
+    require_roles,
+)
+from app.pro_models import ProProfile
+from app.services.tier_workflow_service import (
+    _booking_mutex,
+    _lock_booking_row,
+    accept_workflow_job_from_pool,
+    assert_repair_start_authorized,
+    assign_workflow_booking_by_staff,
+    cancel_workflow_booking,
+    claim_open_job_locked,
+    has_active_workflow,
+    is_open_booking_visible_in_pool,
+    release_workflow_booking,
+    sweep_expired_workflow_offers_for_open_bookings,
+    validate_staff_status_assigned_transition,
+)
 
 router = APIRouter(prefix="/api", tags=["Operations"])
 STAFF = (Role.super_admin, Role.admin, Role.manager, Role.agent)
+STAFF_ANY_PROPERTY = (Role.super_admin, Role.admin, Role.agent)
 PROVIDER = Role.service_provider
 ALL_STATUSES = ("open", "assigned", "in_progress", "completed", "cancelled")
+_STAFF_TRANSITIONS: dict[str, set[str]] = {
+    "open": {"assigned", "in_progress", "cancelled"},
+    "assigned": {"open", "in_progress", "cancelled"},
+    "in_progress": {"completed", "cancelled"},
+    "completed": set(),
+    "cancelled": set(),
+}
+
+
+def _assert_manager_property_access(db: Session, user: User, property_id: int | None) -> None:
+    if user.role != Role.manager or property_id is None:
+        return
+    prop = db.get(Property, property_id)
+    if not prop or prop.manager_id != user.id:
+        raise HTTPException(403, "You do not manage this property")
 
 
 def add_months(d: date, n: int) -> date:
@@ -40,9 +75,12 @@ def list_users(role: Role | None = None, db: Session = Depends(get_db),
 # ================= UNITS =================
 @router.post("/units", response_model=UnitOut)
 def create_unit(data: UnitIn, db: Session = Depends(get_db),
-                _: User = Depends(require_roles(*STAFF))):
-    if not db.get(Property, data.property_id):
+                user: User = Depends(require_roles(*STAFF))):
+    prop = db.get(Property, data.property_id)
+    if not prop:
         raise HTTPException(404, "Property not found")
+    if user.role == Role.manager and prop.manager_id != user.id:
+        raise HTTPException(403, "You do not manage this property")
     u = Unit(**data.model_dump())
     db.add(u); db.commit(); db.refresh(u)
     return u
@@ -50,17 +88,25 @@ def create_unit(data: UnitIn, db: Session = Depends(get_db),
 
 @router.get("/properties/{pid}/units", response_model=list[UnitOut])
 def property_units(pid: int, db: Session = Depends(get_db),
-                   _: User = Depends(require_roles(*STAFF, Role.owner))):
+                   user: User = Depends(require_roles(*STAFF, Role.owner))):
+    prop = db.get(Property, pid)
+    if not prop:
+        raise HTTPException(404, "Property not found")
+    if user.role == Role.owner and prop.owner_id != user.id:
+        raise HTTPException(403, "You do not own this property")
+    if user.role == Role.manager and prop.manager_id != user.id:
+        raise HTTPException(403, "You do not manage this property")
     return db.query(Unit).filter_by(property_id=pid).all()
 
 
 # ================= LEASES =================
 @router.post("/leases", response_model=LeaseOut)
 def create_lease(data: LeaseIn, db: Session = Depends(get_db),
-                 _: User = Depends(require_roles(*STAFF))):
+                 user: User = Depends(require_roles(*STAFF))):
     unit = db.get(Unit, data.unit_id)
     if not unit:
         raise HTTPException(404, "Unit not found")
+    _assert_manager_property_access(db, user, unit.property_id)
     if not db.get(User, data.tenant_id):
         raise HTTPException(404, "Tenant not found")
     if data.end_date <= data.start_date:
@@ -92,6 +138,10 @@ def _lease_scope(q, user: User):
         return (q.join(Unit, Lease.unit_id == Unit.id)
                  .join(Property, Unit.property_id == Property.id)
                  .filter(Property.owner_id == user.id))
+    if user.role == Role.manager:
+        return (q.join(Unit, Lease.unit_id == Unit.id)
+                 .join(Property, Unit.property_id == Property.id)
+                 .filter(Property.manager_id == user.id))
     return q
 
 
@@ -104,12 +154,13 @@ def list_leases(db: Session = Depends(get_db), user: User = Depends(get_current_
 
 @router.put("/leases/{lid}/end", response_model=LeaseOut)
 def end_lease(lid: int, db: Session = Depends(get_db),
-              _: User = Depends(require_roles(*STAFF))):
+              user: User = Depends(require_roles(*STAFF))):
     lease = db.get(Lease, lid)
     if not lease:
         raise HTTPException(404, "Lease not found")
-    lease.is_active = False
     unit = db.get(Unit, lease.unit_id)
+    _assert_manager_property_access(db, user, unit.property_id if unit else None)
+    lease.is_active = False
     db.get(Property, unit.property_id).status = PropertyStatus.available
     db.commit(); db.refresh(lease)
     return lease
@@ -119,25 +170,40 @@ def end_lease(lid: int, db: Session = Depends(get_db),
 @router.get("/payments", response_model=list[PaymentOut])
 def list_payments(status: str | None = None, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
+    """Read-only payment listing computing effective overdue status without mutating DB."""
     if user.role == PROVIDER:
         return []
-    db.query(Payment).filter(Payment.status == "pending",
-                             Payment.due_date < date.today()
-                             ).update({"status": "overdue"})
-    db.commit()
     q = db.query(Payment).join(Lease, Payment.lease_id == Lease.id)
     q = _lease_scope(q, user)
-    if status:
-        q = q.filter(Payment.status == status)
-    return q.order_by(Payment.due_date).all()
+    rows = q.order_by(Payment.due_date).all()
+    today = date.today()
+    results: list[PaymentOut] = []
+    for p in rows:
+        effective_status = "overdue" if (p.status == "pending" and p.due_date < today) else p.status
+        if status and effective_status != status:
+            continue
+        results.append(
+            PaymentOut(
+                id=p.id,
+                lease_id=p.lease_id,
+                amount=float(p.amount),
+                due_date=p.due_date,
+                paid_date=p.paid_date,
+                status=effective_status,
+            )
+        )
+    return results
 
 
 @router.put("/payments/{pid}/pay", response_model=PaymentOut)
 def mark_paid(pid: int, db: Session = Depends(get_db),
-              _: User = Depends(require_roles(*STAFF))):
+              user: User = Depends(require_roles(*STAFF))):
     p = db.get(Payment, pid)
     if not p:
         raise HTTPException(404, "Payment not found")
+    lease = db.get(Lease, p.lease_id)
+    unit = db.get(Unit, lease.unit_id) if lease else None
+    _assert_manager_property_access(db, user, unit.property_id if unit else None)
     p.status, p.paid_date = "paid", date.today()
     db.commit(); db.refresh(p)
     return p
@@ -149,8 +215,27 @@ def create_booking(data: MaintenanceIn, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     if user.role == PROVIDER:
         raise HTTPException(403, "Providers cannot create bookings")
-    if data.property_id and not db.get(Property, data.property_id):
-        raise HTTPException(404, "Property not found")
+    if data.property_id:
+        prop = db.get(Property, data.property_id)
+        if not prop:
+            raise HTTPException(404, "Property not found")
+        if user.role == Role.tenant:
+            has_lease = (
+                db.query(Lease)
+                .join(Unit, Lease.unit_id == Unit.id)
+                .filter(
+                    Lease.tenant_id == user.id,
+                    Lease.is_active.is_(True),
+                    Unit.property_id == data.property_id,
+                )
+                .first()
+            )
+            if not has_lease:
+                raise HTTPException(403, "You do not have access to this property")
+        elif user.role == Role.owner and prop.owner_id != user.id:
+            raise HTTPException(403, "You do not own this property")
+        elif user.role == Role.manager and prop.manager_id != user.id:
+            raise HTTPException(403, "You do not manage this property")
     if not data.property_id and not (data.address or "").strip():
         raise HTTPException(400, "Address is required")
     if data.service_type != "general" and data.service_type not in SERVICE_TYPES:
@@ -179,6 +264,10 @@ def list_bookings(status: str | None = None, db: Session = Depends(get_db),
         q = (q.outerjoin(Property, MaintenanceRequest.property_id == Property.id)
               .filter(or_(MaintenanceRequest.raised_by == user.id,
                           Property.owner_id == user.id)))
+    elif user.role == Role.manager:
+        q = (q.outerjoin(Property, MaintenanceRequest.property_id == Property.id)
+              .filter(or_(MaintenanceRequest.raised_by == user.id,
+                          Property.manager_id == user.id)))
     if status:
         q = q.filter(MaintenanceRequest.status == status)
     return q.order_by(MaintenanceRequest.id.desc()).all()
@@ -186,41 +275,55 @@ def list_bookings(status: str | None = None, db: Session = Depends(get_db),
 
 @router.put("/maintenance/{mid}/assign", response_model=MaintenanceOut)
 def assign_booking(mid: int, provider_id: int, db: Session = Depends(get_db),
-                   _: User = Depends(require_roles(*STAFF))):
+                   user: User = Depends(require_roles(*STAFF))):
     prov = db.get(User, provider_id)
     if not prov or prov.role != PROVIDER:
         raise HTTPException(400, "User is not a service provider")
     m = db.get(MaintenanceRequest, mid)
     if not m:
         raise HTTPException(404, "Request not found")
-    if m.status in ("completed", "cancelled"):
-        raise HTTPException(400, f"Booking already {m.status}")
-    m.assigned_to = provider_id
-    m.status = "assigned"
-    db.commit(); db.refresh(m)
-    return m
+    _assert_manager_property_access(db, user, m.property_id)
+    return assign_workflow_booking_by_staff(db, mid, prov)
 
 
 @router.put("/maintenance/{mid}/status", response_model=MaintenanceOut)
 def update_status(mid: int, status: str, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    m = db.get(MaintenanceRequest, mid)
-    if not m:
-        raise HTTPException(404, "Request not found")
-    if user.role == PROVIDER:
-        if m.assigned_to != user.id:
-            raise HTTPException(403, "Not your job")
-        nxt = {"assigned": "in_progress", "in_progress": "completed"}
-        if nxt.get(m.status) != status:
-            raise HTTPException(400, f"Cannot change {m.status} to {status}")
-    elif user.role in STAFF:
-        if status not in ALL_STATUSES:
-            raise HTTPException(400, "Invalid status")
-    else:
-        raise HTTPException(403, "Permission denied")
-    m.status = status
-    db.commit(); db.refresh(m)
-    return m
+    with _booking_mutex(mid):
+        m = _lock_booking_row(db, mid)
+        if not m:
+            raise HTTPException(404, "Request not found")
+        if user.role == PROVIDER:
+            if m.assigned_to != user.id:
+                raise HTTPException(403, "Not your job")
+            nxt = {"assigned": "in_progress", "in_progress": "completed"}
+            if nxt.get(m.status) != status:
+                raise HTTPException(400, f"Cannot change {m.status} to {status}")
+        elif user.role in STAFF:
+            _assert_manager_property_access(db, user, m.property_id)
+            if status not in ALL_STATUSES:
+                raise HTTPException(400, "Invalid status")
+            if status != m.status and status not in _STAFF_TRANSITIONS.get(m.status, set()):
+                raise HTTPException(400, f"Invalid transition from {m.status} to {status}")
+        else:
+            raise HTTPException(403, "Permission denied")
+
+        if status == "open":
+            if m.status == "assigned":
+                release_workflow_booking(db, mid, user, commit=True)
+                return db.get(MaintenanceRequest, mid)
+        elif status == "cancelled":
+            cancel_workflow_booking(db, mid, user, allow_in_progress=True, commit=True)
+            return db.get(MaintenanceRequest, mid)
+        elif status == "assigned":
+            validate_staff_status_assigned_transition(db, m)
+        elif status == "in_progress":
+            assert_repair_start_authorized(db, m)
+
+        m.status = status
+        db.commit()
+        db.refresh(m)
+        return m
 
 
 @router.put("/maintenance/{mid}/cancel", response_model=MaintenanceOut)
@@ -229,11 +332,8 @@ def cancel_booking(mid: int, db: Session = Depends(get_db),
     m = db.get(MaintenanceRequest, mid)
     if not m or m.raised_by != user.id:
         raise HTTPException(404, "Booking not found")
-    if m.status not in ("open", "assigned"):
-        raise HTTPException(400, "You cannot cancel after work has started")
-    m.status = "cancelled"
-    db.commit(); db.refresh(m)
-    return m
+    cancel_workflow_booking(db, mid, user, allow_in_progress=False, commit=True)
+    return db.get(MaintenanceRequest, mid)
 
 
 @router.put("/maintenance/{mid}/rate", response_model=MaintenanceOut)
@@ -256,31 +356,30 @@ def rate_booking(mid: int, data: RatingIn, db: Session = Depends(get_db),
 @router.get("/jobs/available", response_model=list[AvailableJobOut])
 def available_jobs(db: Session = Depends(get_db),
                    user: User = Depends(require_roles(PROVIDER))):
-    """Open, unassigned jobs that match this provider's service type."""
-    return (db.query(MaintenanceRequest)
-            .filter(MaintenanceRequest.status == "open",
-                    MaintenanceRequest.assigned_to.is_(None),
-                    MaintenanceRequest.service_type.in_(
-                        (user.service_type or "").split(",")))
-            .order_by(MaintenanceRequest.id.desc()).all())
+    """Open, unassigned jobs that match an available provider's service types."""
+    skills = get_provider_db_skills(db, user)
+    if not skills:
+        return []
+    pro_row = db.get(ProProfile, user.id)
+    pro_data = pro_row.data if pro_row and isinstance(pro_row.data, dict) else {}
+    if not pro_data.get("available", True):
+        return []
+    declined = pro_data.get("declined") or []
+    q = (db.query(MaintenanceRequest)
+         .filter(MaintenanceRequest.status == "open",
+                 MaintenanceRequest.assigned_to.is_(None),
+                 MaintenanceRequest.service_type.in_(skills)))
+    if declined:
+        q = q.filter(MaintenanceRequest.id.notin_(declined))
+    rows = q.order_by(MaintenanceRequest.id.desc()).all()
+    sweep_expired_workflow_offers_for_open_bookings(db, [row.id for row in rows])
+    return [row for row in rows if is_open_booking_visible_in_pool(db, row.id, user.id)]
 
 
 @router.put("/jobs/{mid}/accept", response_model=MaintenanceOut)
 def accept_job(mid: int, db: Session = Depends(get_db),
                user: User = Depends(require_roles(PROVIDER))):
-    updated = (db.query(MaintenanceRequest)
-               .filter(MaintenanceRequest.id == mid,
-                       MaintenanceRequest.status == "open",
-                       MaintenanceRequest.assigned_to.is_(None),
-                       MaintenanceRequest.service_type.in_(
-                        (user.service_type or "").split(",")))
-               .update({"assigned_to": user.id, "status": "assigned"},
-                       synchronize_session=False))
-    db.commit()
-    if not updated:
-        raise HTTPException(400, "Job is not available (someone else accepted it)")
-    db.expire_all()
-    return db.get(MaintenanceRequest, mid)
+    return claim_open_job_locked(db, mid, user)
 
 
 @router.get("/providers/me/stats")

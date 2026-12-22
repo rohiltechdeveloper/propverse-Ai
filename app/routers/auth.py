@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from app.constants import SERVICE_TYPES
+from app.constants import SERVICE_TYPES, normalize_skill_to_app, normalize_skill_to_db
 from app.database import get_db
 from app.models import User, Role
+from app.pro_models import ProProfile
 from app.schemas import (RegisterIn, RegisterProviderIn, LoginIn, TokenOut,
                          UserOut, ProfileUpdateIn, PasswordChangeIn)
 from app.security import hash_password, verify_password, create_token
@@ -29,10 +30,11 @@ def register(data: RegisterIn, db: Session = Depends(get_db)):
 
 @router.post("/register-provider", response_model=TokenOut)
 def register_provider(data: RegisterProviderIn, db: Session = Depends(get_db)):
-    """Public signup for SERVICE PROVIDERS. Returns a token so the app can enter directly."""
-    # Format: "electrician,ac_technician" (max 3: column size 50)
-    services = list(dict.fromkeys(data.service_type.split(",")))
-    if len(services) > 3 or any(s not in SERVICE_TYPES for s in services):
+    """Public signup for SERVICE PROVIDERS with normalized skills and an initial ProProfile."""
+    services = list(
+        dict.fromkeys(normalize_skill_to_db(s) for s in data.service_type.split(",") if s.strip())
+    )
+    if not services or len(services) > 3 or any(s not in SERVICE_TYPES for s in services):
         raise HTTPException(400, "Invalid service type")
     if _email_taken(db, data.email):
         raise HTTPException(400, "Email already registered")
@@ -40,7 +42,19 @@ def register_provider(data: RegisterProviderIn, db: Session = Depends(get_db)):
                 phone=(data.phone or "").strip() or None,
                 password_hash=hash_password(data.password),
                 role=Role.service_provider, service_type=",".join(services))
-    db.add(user); db.commit(); db.refresh(user)
+    db.add(user)
+    db.flush()
+    db.add(
+        ProProfile(
+            user_id=user.id,
+            data={
+                "complete": False,
+                "available": True,
+                "skills": [normalize_skill_to_app(s) for s in services],
+            },
+        )
+    )
+    db.commit(); db.refresh(user)
     return TokenOut(access_token=create_token(user.id, user.role.value), user=user)
 
 

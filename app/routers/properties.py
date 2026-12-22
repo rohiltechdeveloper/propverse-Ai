@@ -57,10 +57,12 @@ def get_one(pid: int, db: Session = Depends(get_db),
 
 @router.put("/{pid}", response_model=PropertyOut)
 def update(pid: int, data: PropertyIn, db: Session = Depends(get_db),
-           _: User = Depends(require_roles(*STAFF))):
+           user: User = Depends(require_roles(*STAFF))):
     p = db.get(Property, pid)
     if not p:
         raise HTTPException(404, "Property not found")
+    if user.role == Role.manager and p.manager_id != user.id:
+        raise HTTPException(403, "You do not manage this property")
     for k, v in data.model_dump().items():
         setattr(p, k, v)
     db.commit(); db.refresh(p)

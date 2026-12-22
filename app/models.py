@@ -30,7 +30,7 @@ class User(Base):
     phone: Mapped[str | None] = mapped_column(String(30))
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[Role] = mapped_column(Enum(Role), default=Role.tenant)
-    service_type: Mapped[str | None] = mapped_column(String(50))   # providers only
+    service_type: Mapped[str | None] = mapped_column(String(255))   # providers only (matches DB VARCHAR(255))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 

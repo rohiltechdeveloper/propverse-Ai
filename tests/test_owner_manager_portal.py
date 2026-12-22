@@ -1,0 +1,383 @@
+"""Comprehensive tests for Owner & Manager `/api/v1` backend portals.
+
+Mounts the four Owner/Manager routers onto an isolated FastAPI test app backed
+by an in-memory SQLite database so these tests run cleanly even without the
+external AI Engine repo (`Propverse AI`).
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.database import Base, get_db
+from app.models import Property, PropertyStatus, Role, User
+from app import owner_manager_models, pro_models  # noqa: F401
+from app.routers import manager_portal, owner_portal, passport_reports, portal_auth
+from app.security import hash_password
+
+
+def _build_portal_app() -> FastAPI:
+    app = FastAPI(title="Owner & Manager Portal Test App")
+    app.include_router(portal_auth.router)
+    app.include_router(owner_portal.router)
+    app.include_router(manager_portal.router)
+    app.include_router(passport_reports.router)
+    return app
+
+
+@pytest.fixture()
+def portal_ctx():
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+    db = TestingSession()
+
+    app = _build_portal_app()
+
+    def _override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = _override_db
+
+    # Seed users across all 4 roles + 2 owners + 2 managers
+    pw = "StrongPass!23"
+    owner_a = User(name="Tariq", email="tariq@test.ae", password_hash=hash_password(pw), role=Role.owner)
+    owner_b = User(name="Huda", email="huda@test.ae", password_hash=hash_password(pw), role=Role.owner)
+    mgr_a = User(name="Alex", email="alex@test.ae", password_hash=hash_password(pw), role=Role.manager)
+    mgr_b = User(name="Omar", email="omar@test.ae", password_hash=hash_password(pw), role=Role.manager)
+    tenant = User(name="Nadia", email="nadia@test.ae", password_hash=hash_password(pw), role=Role.tenant)
+    tech = User(name="Imran", email="imran@test.ae", password_hash=hash_password(pw), role=Role.service_provider, service_type="electrician")
+    db.add_all([owner_a, owner_b, mgr_a, mgr_b, tenant, tech])
+    db.commit()
+
+    def _login(email: str) -> dict:
+        with TestClient(app) as c:
+            res = c.post("/api/v1/auth/login", json={"email": email, "password": pw})
+            assert res.status_code == 200, res.text
+            return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+    with TestClient(app) as client:
+        yield {
+            "client": client,
+            "db": db,
+            "pw": pw,
+            "users": {
+                "owner_a": owner_a,
+                "owner_b": owner_b,
+                "mgr_a": mgr_a,
+                "mgr_b": mgr_b,
+                "tenant": tenant,
+                "tech": tech,
+            },
+            "headers": {
+                "owner_a": _login("tariq@test.ae"),
+                "owner_b": _login("huda@test.ae"),
+                "mgr_a": _login("alex@test.ae"),
+                "mgr_b": _login("omar@test.ae"),
+                "tenant": _login("nadia@test.ae"),
+                "tech": _login("imran@test.ae"),
+            },
+        }
+
+    app.dependency_overrides.clear()
+    db.close()
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
+
+
+def test_auth_login_canonical_role_threshold_and_logout_revocation(portal_ctx):
+    c = portal_ctx["client"]
+    hdr = portal_ctx["headers"]["owner_a"]
+
+    me = c.get("/api/v1/auth/me", headers=hdr)
+    assert me.status_code == 200
+    assert me.json()["role"] == "property_owner"
+    assert me.json()["legacy_role"] == "owner"
+
+    upd = c.patch("/api/v1/auth/owner/threshold", headers=hdr, json={"approval_threshold_aed": 7500})
+    assert upd.status_code == 200
+    assert upd.json()["approval_threshold_aed"] == 7500.0
+
+    # Managers cannot change owner approval thresholds
+    assert (
+        c.patch(
+            "/api/v1/auth/owner/threshold",
+            headers=portal_ctx["headers"]["mgr_a"],
+            json={"approval_threshold_aed": 100},
+        ).status_code
+        == 403
+    )
+
+    out = c.post("/api/v1/auth/logout", headers=hdr)
+    assert out.status_code == 200
+    assert c.get("/api/v1/auth/me", headers=hdr).status_code == 401
+
+
+def test_multi_owner_isolation_and_immutable_manager_history(portal_ctx):
+    c = portal_ctx["client"]
+    h = portal_ctx["headers"]
+    u = portal_ctx["users"]
+
+    pa = c.post(
+        "/api/v1/properties",
+        headers=h["owner_a"],
+        json={"title": "Marina Tower", "property_type": "Tower", "district": "Marina"},
+    ).json()
+    pb = c.post(
+        "/api/v1/properties",
+        headers=h["owner_b"],
+        json={"title": "Palm View", "property_type": "Complex", "district": "Al Sufouh"},
+    ).json()
+
+    # Cross-owner isolation
+    assert c.get(f"/api/v1/properties/{pb['id']}", headers=h["owner_a"]).status_code == 403
+    assert c.get(f"/api/v1/properties/{pb['id']}/units", headers=h["owner_a"]).status_code == 403
+
+    # Assign mgr_a to BOTH owners' properties
+    a1 = c.post(
+        f"/api/v1/properties/{pa['id']}/manager-assignments",
+        headers=h["owner_a"],
+        json={"manager_id": u["mgr_a"].id, "notes": "Primary"},
+    )
+    assert a1.status_code == 201
+    a2 = c.post(
+        f"/api/v1/properties/{pb['id']}/manager-assignments",
+        headers=h["owner_b"],
+        json={"manager_id": u["mgr_a"].id, "notes": "Coastal"},
+    )
+    assert a2.status_code == 201
+
+    mgr_props = c.get("/api/v1/properties", headers=h["mgr_a"]).json()["items"]
+    assert {p["id"] for p in mgr_props} == {pa["id"], pb["id"]}
+
+    # Manager cannot edit owner-level fields
+    assert (
+        c.patch(
+            f"/api/v1/properties/{pa['id']}",
+            headers=h["mgr_a"],
+            json={"title": "Hijacked Name"},
+        ).status_code
+        == 403
+    )
+    assert (
+        c.patch(
+            f"/api/v1/properties/{pa['id']}",
+            headers=h["mgr_a"],
+            json={"maintenance_status": "watchlist"},
+        ).status_code
+        == 200
+    )
+
+    # Reassign pa to mgr_b -> previous row MUST stay archived as 'ended'
+    reassigned = c.post(
+        f"/api/v1/properties/{pa['id']}/manager-assignments",
+        headers=h["owner_a"],
+        json={"manager_id": u["mgr_b"].id, "reason": "Rotation"},
+    )
+    assert reassigned.status_code == 201
+    history = c.get(
+        f"/api/v1/properties/{pa['id']}/manager-assignments/history",
+        headers=h["owner_a"],
+    ).json()["items"]
+    assert len(history) == 2
+    assert {row["status"] for row in history} == {"active", "ended"}
+
+    # Revoked manager loses access immediately
+    assert c.get(f"/api/v1/properties/{pa['id']}", headers=h["mgr_a"]).status_code == 403
+
+
+def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_ctx):
+    c = portal_ctx["client"]
+    h = portal_ctx["headers"]
+    u = portal_ctx["users"]
+
+    prop = c.post(
+        "/api/v1/properties",
+        headers=h["owner_a"],
+        json={"title": "Green Residency", "property_type": "Apartment", "district": "JVC"},
+    ).json()
+    unit = c.post(
+        f"/api/v1/properties/{prop['id']}/units",
+        headers=h["owner_a"],
+        json={"unit_number": "302", "floor": 3, "unit_type": "2BR"},
+    ).json()
+    c.post(
+        f"/api/v1/properties/{prop['id']}/manager-assignments",
+        headers=h["owner_a"],
+        json={"manager_id": u["mgr_a"].id},
+    )
+    c.post(
+        "/api/v1/manager/occupancies",
+        headers=h["mgr_a"],
+        json={"unit_id": unit["id"], "tenant_id": u["tenant"].id, "move_in_date": str(date.today())},
+    )
+
+    # Tier 1 safety-locked complaint
+    cmp_res = c.post(
+        "/api/v1/complaints",
+        headers=h["tenant"],
+        json={
+            "property_id": prop["id"],
+            "unit_id": unit["id"],
+            "category": "Electrical",
+            "title": "Water dripping near breaker panel",
+            "service_type": "electrician",
+            "tier": "tier_1",
+            "is_emergency": True,
+        },
+    )
+    assert cmp_res.status_code == 201
+    cmp_data = cmp_res.json()
+    repair_id = cmp_data["repair_job_id"]
+
+    # Tier 1 cannot be downgraded manually
+    assert (
+        c.patch(
+            f"/api/v1/complaints/{cmp_data['id']}/status",
+            headers=h["mgr_a"],
+            json={"status": "in_progress", "requested_tier": "tier_3"},
+        ).status_code
+        == 403
+    )
+    # Owner is read-only on daily complaint status processing
+    assert (
+        c.patch(
+            f"/api/v1/complaints/{cmp_data['id']}/status",
+            headers=h["owner_a"],
+            json={"status": "in_progress"},
+        ).status_code
+        == 403
+    )
+
+    # Assign technician -> tech executes -> submits awaiting_verification
+    c.post(
+        f"/api/v1/repairs/{repair_id}/assign",
+        headers=h["mgr_a"],
+        json={"technician_id": u["tech"].id, "estimated_cost_aed": 8200},
+    )
+    assert (
+        c.patch(
+            f"/api/v1/repairs/{repair_id}/status",
+            headers=h["tech"],
+            json={"status": "in_progress"},
+        ).status_code
+        == 200
+    )
+    assert (
+        c.patch(
+            f"/api/v1/repairs/{repair_id}/status",
+            headers=h["tech"],
+            json={"status": "awaiting_verification", "technician_notes": "Sealed riser"},
+        ).status_code
+        == 200
+    )
+
+    # Technician cannot self-verify
+    assert (
+        c.post(
+            f"/api/v1/repairs/{repair_id}/verify",
+            headers=h["tech"],
+            json={"approved": True},
+        ).status_code
+        == 403
+    )
+
+    # Rework requires notes -> then re-submit -> verify -> auto-logs to Property Passport
+    assert (
+        c.post(
+            f"/api/v1/repairs/{repair_id}/verify",
+            headers=h["mgr_a"],
+            json={"approved": False, "notes": ""},
+        ).status_code
+        == 400
+    )
+    assert (
+        c.post(
+            f"/api/v1/repairs/{repair_id}/verify",
+            headers=h["mgr_a"],
+            json={"approved": False, "notes": "Recheck seal pressure"},
+        ).status_code
+        == 200
+    )
+    c.patch(
+        f"/api/v1/repairs/{repair_id}/status",
+        headers=h["tech"],
+        json={"status": "awaiting_verification"},
+    )
+    ver_ok = c.post(
+        f"/api/v1/repairs/{repair_id}/verify",
+        headers=h["mgr_a"],
+        json={"approved": True, "notes": "Verified watertight"},
+    )
+    assert ver_ok.status_code == 200
+    assert ver_ok.json()["status"] == "verified"
+
+    passport = c.get(f"/api/v1/properties/{prop['id']}/passport", headers=h["owner_a"]).json()
+    assert len(passport["maintenance_records"]) == 1
+    assert passport["maintenance_records"][0]["record_type"] == "verification"
+
+    # Approval workflow: manager cannot self-approve, reject requires comment, resubmit works
+    appr = c.post(
+        "/api/v1/approvals",
+        headers=h["mgr_a"],
+        json={
+            "property_id": prop["id"],
+            "booking_id": cmp_data["id"],
+            "repair_job_id": repair_id,
+            "request_type": "emergency_repair_review",
+            "priority": "tier_1",
+            "title": "Emergency panel drying",
+            "description": "Exceeds threshold",
+            "estimated_amount_aed": 8200,
+            "is_emergency_post_review": True,
+        },
+    ).json()
+    assert c.post(f"/api/v1/approvals/{appr['id']}/approve", headers=h["mgr_a"], json={}).status_code == 403
+    assert c.post(f"/api/v1/approvals/{appr['id']}/request-info", headers=h["owner_a"], json={}).status_code == 400
+    assert (
+        c.post(
+            f"/api/v1/approvals/{appr['id']}/request-info",
+            headers=h["owner_a"],
+            json={"comment": "Attach quote breakdown"},
+        ).status_code
+        == 200
+    )
+    assert (
+        c.post(
+            f"/api/v1/approvals/{appr['id']}/resubmit",
+            headers=h["mgr_a"],
+            json={"explanation": "Uploaded vendor itemized quote"},
+        ).status_code
+        == 200
+    )
+    decided = c.post(
+        f"/api/v1/approvals/{appr['id']}/approve",
+        headers=h["owner_a"],
+        json={"comment": "Approved"},
+    )
+    assert decided.status_code == 200
+    assert len(decided.json()["events"]) == 4
+
+    # Operational reports omit all rental / financial accounting keys
+    dash = c.get("/api/v1/owner/dashboard", headers=h["owner_a"]).json()
+    rep_health = c.get("/api/v1/reports/property-health", headers=h["owner_a"]).json()
+    rep_perf = c.get("/api/v1/reports/repair-performance", headers=h["owner_a"]).json()
+    for blob in (str(dash), str(rep_health), str(rep_perf)):
+        for forbidden in ("income_received_aed", "pending_aed", "rent_amount", "ejari"):
+            assert forbidden not in blob
+
+    # Notifications exist and mark-read works
+    notifs = c.get("/api/v1/notifications", headers=h["owner_a"]).json()["items"]
+    assert len(notifs) >= 1
+    assert c.patch(f"/api/v1/notifications/{notifs[0]['id']}/read", headers=h["owner_a"]).status_code == 200

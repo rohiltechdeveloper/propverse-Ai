@@ -657,10 +657,10 @@ def _authorize_recommendation_access(
         )
 
     if booking.property_id is None:
-        if user.role not in (*STAFF_ANY_PROPERTY, Role.manager):
+        if user.role not in STAFF_ANY_PROPERTY:
             raise HTTPException(
                 status_code=403,
-                detail="Owners cannot access bookings not linked to an owned property",
+                detail="Owners and managers cannot access bookings not linked to an assigned property",
             )
         return None
 

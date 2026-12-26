@@ -61,9 +61,16 @@ def update(pid: int, data: PropertyIn, db: Session = Depends(get_db),
     p = db.get(Property, pid)
     if not p:
         raise HTTPException(404, "Property not found")
-    if user.role == Role.manager and p.manager_id != user.id:
-        raise HTTPException(403, "You do not manage this property")
-    for k, v in data.model_dump().items():
+    payload = data.model_dump()
+    if user.role == Role.manager:
+        if p.manager_id != user.id:
+            raise HTTPException(403, "You do not manage this property")
+        if payload.get("owner_id") != p.owner_id or payload.get("manager_id") != p.manager_id:
+            raise HTTPException(
+                403,
+                "Managers cannot modify property ownership or manager assignment",
+            )
+    for k, v in payload.items():
         setattr(p, k, v)
     db.commit(); db.refresh(p)
     return p

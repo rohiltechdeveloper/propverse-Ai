@@ -65,8 +65,35 @@ def service_types():
 # ================= USERS =================
 @router.get("/users", response_model=list[UserOut])
 def list_users(role: Role | None = None, db: Session = Depends(get_db),
-               _: User = Depends(require_roles(*STAFF))):
+               user: User = Depends(require_roles(*STAFF))):
     q = db.query(User)
+    if user.role == Role.manager:
+        prop_ids = [
+            p.id for p in db.query(Property.id).filter(Property.manager_id == user.id).all()
+        ]
+        allowed_ids = {user.id}
+        if prop_ids:
+            owner_ids = [
+                r[0]
+                for r in db.query(Property.owner_id)
+                .filter(Property.id.in_(prop_ids), Property.owner_id.isnot(None))
+                .all()
+            ]
+            tenant_ids = [
+                r[0]
+                for r in db.query(Lease.tenant_id)
+                .join(Unit, Lease.unit_id == Unit.id)
+                .filter(Unit.property_id.in_(prop_ids))
+                .all()
+            ]
+            allowed_ids.update(owner_ids)
+            allowed_ids.update(tenant_ids)
+        provider_ids = [
+            r[0]
+            for r in db.query(User.id).filter(User.role == PROVIDER, User.is_active.is_(True)).all()
+        ]
+        allowed_ids.update(provider_ids)
+        q = q.filter(User.id.in_(allowed_ids))
     if role:
         q = q.filter(User.role == role)
     return q.order_by(User.id).all()
@@ -401,23 +428,70 @@ def provider_stats(db: Session = Depends(get_db),
 # ================= REPORTS + AI CONTEXT =================
 @router.get("/reports/summary")
 def summary(db: Session = Depends(get_db),
-            _: User = Depends(require_roles(*STAFF))):
-    total = db.query(Property).count()
-    rented = db.query(Property).filter_by(status=PropertyStatus.rented).count()
-    available = db.query(Property).filter_by(status=PropertyStatus.available).count()
-    paid = sum(float(p.amount) for p in db.query(Payment).filter_by(status="paid"))
-    pending = sum(float(p.amount) for p in db.query(Payment)
-                  .filter(Payment.status.in_(["pending", "overdue"])))
+            user: User = Depends(require_roles(*STAFF))):
+    prop_q = db.query(Property)
+    pay_q = db.query(Payment)
+    mr_q = db.query(MaintenanceRequest)
+
+    if user.role == Role.manager:
+        prop_ids = [
+            r[0] for r in db.query(Property.id).filter(Property.manager_id == user.id).all()
+        ]
+        if not prop_ids:
+            return {
+                "total_properties": 0,
+                "rented": 0,
+                "available": 0,
+                "occupancy_percent": 0,
+                "total_owners": 0,
+                "total_tenants": 0,
+                "total_providers": db.query(User).filter_by(role=PROVIDER).count(),
+                "open_bookings": 0,
+                "completed_bookings": 0,
+                "income_received_aed": 0.0,
+                "pending_aed": 0.0,
+            }
+        prop_q = prop_q.filter(Property.id.in_(prop_ids))
+        pay_q = (
+            pay_q.join(Lease, Payment.lease_id == Lease.id)
+            .join(Unit, Lease.unit_id == Unit.id)
+            .filter(Unit.property_id.in_(prop_ids))
+        )
+        mr_q = mr_q.filter(MaintenanceRequest.property_id.in_(prop_ids))
+        total_owners = (
+            db.query(Property.owner_id)
+            .filter(Property.id.in_(prop_ids), Property.owner_id.isnot(None))
+            .distinct()
+            .count()
+        )
+        total_tenants = (
+            db.query(Lease.tenant_id)
+            .join(Unit, Lease.unit_id == Unit.id)
+            .filter(Unit.property_id.in_(prop_ids), Lease.is_active.is_(True))
+            .distinct()
+            .count()
+        )
+    else:
+        total_owners = db.query(User).filter_by(role=Role.owner).count()
+        total_tenants = db.query(User).filter_by(role=Role.tenant).count()
+
+    total = prop_q.count()
+    rented = prop_q.filter(Property.status == PropertyStatus.rented).count()
+    available = prop_q.filter(Property.status == PropertyStatus.available).count()
+    paid = sum(float(p.amount) for p in pay_q.filter(Payment.status == "paid"))
+    pending = sum(
+        float(p.amount) for p in pay_q.filter(Payment.status.in_(["pending", "overdue"]))
+    )
     return {
         "total_properties": total,
         "rented": rented,
         "available": available,
         "occupancy_percent": round(rented / total * 100, 1) if total else 0,
-        "total_owners": db.query(User).filter_by(role=Role.owner).count(),
-        "total_tenants": db.query(User).filter_by(role=Role.tenant).count(),
+        "total_owners": total_owners,
+        "total_tenants": total_tenants,
         "total_providers": db.query(User).filter_by(role=PROVIDER).count(),
-        "open_bookings": db.query(MaintenanceRequest).filter_by(status="open").count(),
-        "completed_bookings": db.query(MaintenanceRequest).filter_by(status="completed").count(),
+        "open_bookings": mr_q.filter(MaintenanceRequest.status == "open").count(),
+        "completed_bookings": mr_q.filter(MaintenanceRequest.status == "completed").count(),
         "income_received_aed": paid,
         "pending_aed": pending,
     }
@@ -425,17 +499,46 @@ def summary(db: Session = Depends(get_db),
 
 @router.get("/ai/context")
 def ai_context(db: Session = Depends(get_db),
-               _: User = Depends(require_roles(*STAFF))):
-    """Read-only snapshot for the AI colleague."""
+               user: User = Depends(require_roles(*STAFF))):
+    """Read-only snapshot for the AI colleague (scoped for managers)."""
     today = date.today()
-    overdue = db.query(Payment).filter(
-        Payment.status.in_(["pending", "overdue"]), Payment.due_date < today).all()
-    expiring = db.query(Lease).filter(
-        Lease.is_active.is_(True),
-        Lease.end_date <= today + timedelta(days=60)).all()
-    available = db.query(Property).filter_by(status=PropertyStatus.available).all()
-    open_jobs = db.query(MaintenanceRequest).filter(
-        MaintenanceRequest.status.in_(["open", "assigned", "in_progress"])).all()
+    pay_q = db.query(Payment).filter(
+        Payment.status.in_(["pending", "overdue"]), Payment.due_date < today
+    )
+    lease_q = db.query(Lease).filter(
+        Lease.is_active.is_(True), Lease.end_date <= today + timedelta(days=60)
+    )
+    prop_q = db.query(Property).filter(Property.status == PropertyStatus.available)
+    mr_q = db.query(MaintenanceRequest).filter(
+        MaintenanceRequest.status.in_(["open", "assigned", "in_progress"])
+    )
+
+    if user.role == Role.manager:
+        prop_ids = [
+            r[0] for r in db.query(Property.id).filter(Property.manager_id == user.id).all()
+        ]
+        if not prop_ids:
+            return {
+                "overdue_payments": [],
+                "leases_expiring_60_days": [],
+                "available_properties": [],
+                "open_maintenance": [],
+            }
+        pay_q = (
+            pay_q.join(Lease, Payment.lease_id == Lease.id)
+            .join(Unit, Lease.unit_id == Unit.id)
+            .filter(Unit.property_id.in_(prop_ids))
+        )
+        lease_q = lease_q.join(Unit, Lease.unit_id == Unit.id).filter(
+            Unit.property_id.in_(prop_ids)
+        )
+        prop_q = prop_q.filter(Property.id.in_(prop_ids))
+        mr_q = mr_q.filter(MaintenanceRequest.property_id.in_(prop_ids))
+
+    overdue = pay_q.all()
+    expiring = lease_q.all()
+    available = prop_q.all()
+    open_jobs = mr_q.all()
     return {
         "overdue_payments": [
             {"payment_id": p.id, "lease_id": p.lease_id,

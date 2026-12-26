@@ -12,6 +12,7 @@ Enforces strict role-based & property-level boundaries:
 from __future__ import annotations
 
 from datetime import date, datetime
+import secrets
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -27,11 +28,14 @@ from app.owner_manager_deps import (
     create_notification,
     get_accessible_property_ids,
     get_active_manager_for_property,
+    get_or_create_notification_prefs,
+    get_or_create_portal_profile,
     get_portal_user,
     normalize_tier,
     paginate_items,
     read_ai_snapshot,
     require_canonical_roles,
+    sync_role_table,
 )
 from app.owner_manager_models import (
     ApprovalEvent,
@@ -49,6 +53,7 @@ from app.owner_manager_models import (
 )
 from app.pro_models import ProProfile
 from app.routers.owner_portal import serialize_property_summary
+from app.security import hash_password
 from app.schemas_portal import (
     ApprovalCreateIn,
     ApprovalDecisionIn,
@@ -59,6 +64,7 @@ from app.schemas_portal import (
     RepairAssignIn,
     RepairStatusUpdateIn,
     RepairVerifyIn,
+    TenantCreateIn,
     TenantOccupancyCreateIn,
     TenantOccupancyEndIn,
 )
@@ -691,6 +697,110 @@ def list_manager_tenants(
             }
         )
     return paginate_items(items, page, page_size)
+
+
+@router.post("/tenants", status_code=201)
+def create_tenant_account(
+    data: TenantCreateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    """Create a tenant login account scoped to an owned/assigned property.
+
+    - Strictly forces `Role.tenant` (cannot escalate to owner/manager/admin).
+    - Hashes password with bcrypt before saving; never stores plaintext.
+    - Returns the initial login credentials ONCE in the response so the owner
+      or manager can share them securely with the tenant.
+    """
+    prop = assert_property_access(db, user, data.property_id)
+
+    unit: Optional[Unit] = None
+    if data.unit_id is not None:
+        unit = db.get(Unit, data.unit_id)
+        if not unit or unit.property_id != prop.id:
+            raise HTTPException(400, "Selected unit does not belong to this property")
+        existing_active = (
+            db.query(TenantOccupancy)
+            .filter(TenantOccupancy.unit_id == unit.id, TenantOccupancy.status == "active")
+            .first()
+        )
+        if existing_active:
+            raise HTTPException(409, "Selected unit already has an active tenant occupancy")
+
+    email = data.email.lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(409, "An account with this email/username is already registered")
+
+    generated = False
+    if data.password:
+        plain_password = data.password
+    else:
+        plain_password = f"Pv@{secrets.token_urlsafe(8)}"
+        generated = True
+
+    tenant = User(
+        name=data.name.strip(),
+        email=email,
+        phone=(data.phone or "").strip() or None,
+        password_hash=hash_password(plain_password),
+        role=Role.tenant,
+        is_active=True,
+    )
+    db.add(tenant)
+    db.flush()
+
+    get_or_create_portal_profile(db, tenant.id)
+    get_or_create_notification_prefs(db, tenant.id)
+    sync_role_table(db, tenant)
+
+    occupancy: Optional[TenantOccupancy] = None
+    if unit is not None:
+        occupancy = TenantOccupancy(
+            property_id=prop.id,
+            unit_id=unit.id,
+            tenant_id=tenant.id,
+            status="active",
+            move_in_date=data.move_in_date or date.today(),
+        )
+        db.add(occupancy)
+
+    create_notification(
+        db,
+        user_id=user.id,
+        title="Tenant Account Created",
+        message=f"Created tenant login for {tenant.name} ({tenant.email}) at {prop.title}.",
+        notif_type="info",
+        entity_type="property",
+        entity_id=prop.id,
+    )
+
+    db.commit()
+    db.refresh(tenant)
+
+    return {
+        "tenant": {
+            "id": tenant.id,
+            "name": tenant.name,
+            "email": tenant.email,
+            "phone": tenant.phone,
+            "role": "tenant",
+            "property_id": prop.id,
+            "property_name": prop.title,
+            "unit_id": unit.id if unit else None,
+            "unit_number": unit.unit_number if unit else None,
+            "occupancy_status": occupancy.status if occupancy else "unassigned",
+            "move_in_date": occupancy.move_in_date if occupancy else None,
+            "is_active": bool(tenant.is_active),
+        },
+        "credentials": {
+            "login_email": tenant.email,
+            "password": plain_password,
+            "role": "tenant",
+            "generated": generated,
+        },
+    }
 
 
 @router.get("/manager/technicians")

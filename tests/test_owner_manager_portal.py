@@ -449,3 +449,123 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
     assert ai_res.status_code == 200
     assert ai_res.json()["predictive_maintenance"] == []
     assert len(ai_res.json()["property_risks"]) == 1
+
+
+def test_owner_and_manager_create_tenant_with_login_credentials_and_isolation(portal_ctx):
+    c = portal_ctx["client"]
+    h = portal_ctx["headers"]
+    u = portal_ctx["users"]
+    db = portal_ctx["db"]
+
+    prop = c.post(
+        "/api/v1/properties",
+        headers=h["owner_a"],
+        json={"title": "Creek Harbour Residence", "property_type": "Tower", "district": "Creek"},
+    ).json()
+    unit_a = c.post(
+        f"/api/v1/properties/{prop['id']}/units",
+        headers=h["owner_a"],
+        json={"unit_number": "101", "floor": 1, "unit_type": "1BR"},
+    ).json()
+    unit_b = c.post(
+        f"/api/v1/properties/{prop['id']}/units",
+        headers=h["owner_a"],
+        json={"unit_number": "102", "floor": 1, "unit_type": "2BR"},
+    ).json()
+    c.post(
+        f"/api/v1/properties/{prop['id']}/manager-assignments",
+        headers=h["owner_a"],
+        json={"manager_id": u["mgr_a"].id},
+    )
+
+    # Owner creates tenant with explicit password
+    owner_res = c.post(
+        "/api/v1/tenants",
+        headers=h["owner_a"],
+        json={
+            "name": "Sara Al Ali",
+            "email": "sara.tenant@test.ae",
+            "phone": "+971 50 111 2233",
+            "password": "TenantLogin!23",
+            "property_id": prop["id"],
+            "unit_id": unit_a["id"],
+        },
+    )
+    assert owner_res.status_code == 201, owner_res.text
+    owner_body = owner_res.json()
+    assert owner_body["tenant"]["role"] == "tenant"
+    assert owner_body["credentials"]["login_email"] == "sara.tenant@test.ae"
+    assert owner_body["credentials"]["password"] == "TenantLogin!23"
+    assert owner_body["credentials"]["generated"] is False
+    assert db.get(owner_manager_models.Tenant, owner_body["tenant"]["id"]) is not None
+
+    # Created tenant can log in immediately
+    login_res = c.post(
+        "/api/v1/auth/login",
+        json={"email": "sara.tenant@test.ae", "password": "TenantLogin!23"},
+    )
+    assert login_res.status_code == 200
+    assert login_res.json()["user"]["role"] == "tenant"
+
+    # Manager creates tenant with auto-generated password
+    mgr_res = c.post(
+        "/api/v1/tenants",
+        headers=h["mgr_a"],
+        json={
+            "name": "Karim Haddad",
+            "email": "karim.tenant@test.ae",
+            "property_id": prop["id"],
+            "unit_id": unit_b["id"],
+        },
+    )
+    assert mgr_res.status_code == 201, mgr_res.text
+    mgr_body = mgr_res.json()
+    assert mgr_body["credentials"]["generated"] is True
+    gen_pw = mgr_body["credentials"]["password"]
+    assert (
+        c.post("/api/v1/auth/login", json={"email": "karim.tenant@test.ae", "password": gen_pw}).status_code
+        == 200
+    )
+
+    # Duplicate email blocked with 409
+    assert (
+        c.post(
+            "/api/v1/tenants",
+            headers=h["owner_a"],
+            json={"name": "Dup", "email": "sara.tenant@test.ae", "property_id": prop["id"]},
+        ).status_code
+        == 409
+    )
+
+    # Cross-owner & unassigned manager blocked with 403
+    assert (
+        c.post(
+            "/api/v1/tenants",
+            headers=h["owner_b"],
+            json={"name": "Owner B Attempt", "email": "x@test.ae", "property_id": prop["id"]},
+        ).status_code
+        == 403
+    )
+    assert (
+        c.post(
+            "/api/v1/tenants",
+            headers=h["mgr_b"],
+            json={"name": "Mgr B Attempt", "email": "y@test.ae", "property_id": prop["id"]},
+        ).status_code
+        == 403
+    )
+
+    # Already occupied unit blocked with 409
+    assert (
+        c.post(
+            "/api/v1/tenants",
+            headers=h["owner_a"],
+            json={
+                "name": "Occupied Attempt",
+                "email": "z@test.ae",
+                "property_id": prop["id"],
+                "unit_id": unit_a["id"],
+            },
+        ).status_code
+        == 409
+    )

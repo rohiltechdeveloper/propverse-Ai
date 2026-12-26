@@ -142,6 +142,16 @@ class TenantOccupancyEndIn(BaseModel):
     move_out_date: date
 
 
+class TenantCreateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, max_length=30)
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    property_id: int
+    unit_id: Optional[int] = None
+    move_in_date: Optional[date] = None
+
+
 # ---------- Manager Assignments ----------
 
 class ManagerInviteIn(BaseModel):

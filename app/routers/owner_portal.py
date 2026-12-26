@@ -25,6 +25,7 @@ from app.owner_manager_deps import (
     normalize_tier,
     paginate_items,
     require_canonical_roles,
+    sync_role_table,
 )
 from app.owner_manager_models import (
     ComplaintMeta,
@@ -78,7 +79,12 @@ def _count_unit_occupancy(db: Session, property_id: int) -> Dict[str, int]:
     }
 
 
-def serialize_property_summary(db: Session, prop: Property) -> Dict[str, Any]:
+def serialize_property_summary(
+    db: Session,
+    prop: Property,
+    *,
+    include_sensitive: bool = True,
+) -> Dict[str, Any]:
     detail = db.get(PropertyDetailMeta, prop.id)
     occ = _count_unit_occupancy(db, prop.id)
     if detail and detail.total_units_override is not None and occ["total_units"] == 0:
@@ -120,12 +126,21 @@ def serialize_property_summary(db: Session, prop: Property) -> Dict[str, Any]:
         "total_units": occ["total_units"],
         "occupied_units": occ["occupied_units"],
         "vacant_units": occ["vacant_units"],
+        "ownership_scope": detail.ownership_scope if detail else "full_building",
         "floors": detail.floors if detail else None,
         "year_built": detail.year_built if detail else None,
         "total_area_sqft": detail.total_area_sqft if detail else None,
         "makani_number": detail.makani_number if detail else None,
+        "title_deed_number": (detail.title_deed_number if detail and include_sensitive else None),
+        "master_community": detail.master_community if detail else None,
         "cooling_system": detail.cooling_system if detail else None,
+        "dewa_premise_number": (detail.dewa_premise_number if detail and include_sensitive else None),
         "amc_status": detail.amc_status if detail else None,
+        "amc_expiry_date": detail.amc_expiry_date if detail else None,
+        "security_desk_phone": (detail.security_desk_phone if detail and include_sensitive else None),
+        "emergency_access_notes": (
+            detail.emergency_access_notes if detail and include_sensitive else None
+        ),
         "maintenance_status": detail.maintenance_status if detail else "healthy",
         "health_score": int(detail.health_score) if detail else 100,
         "risk_level": detail.risk_level if detail else "low",
@@ -404,7 +419,11 @@ def _list_properties_impl(
     q = db.query(Property)
     if accessible is not None:
         q = q.filter(Property.id.in_(accessible))
-    rows = [serialize_property_summary(db, p) for p in q.all()]
+    include_sensitive = canonical_role(user.role) in ("property_owner", "property_manager", "super_admin")
+    rows = [
+        serialize_property_summary(db, p, include_sensitive=include_sensitive)
+        for p in q.all()
+    ]
 
     if district:
         d_low = district.strip().lower()
@@ -464,13 +483,20 @@ def create_portal_property(
     detail = PropertyDetailMeta(
         property_id=prop.id,
         district=data.district.strip(),
+        ownership_scope=data.ownership_scope or "full_building",
         floors=data.floors,
         total_units_override=data.total_units_override,
         year_built=data.year_built,
         total_area_sqft=data.total_area_sqft,
         makani_number=(data.makani_number or "").strip() or None,
+        title_deed_number=(data.title_deed_number or "").strip() or None,
+        master_community=(data.master_community or "").strip() or None,
         cooling_system=(data.cooling_system or "").strip() or None,
+        dewa_premise_number=(data.dewa_premise_number or "").strip() or None,
         amc_status=(data.amc_status or "").strip() or None,
+        amc_expiry_date=data.amc_expiry_date,
+        security_desk_phone=(data.security_desk_phone or "").strip() or None,
+        emergency_access_notes=(data.emergency_access_notes or "").strip() or None,
         maintenance_status=data.maintenance_status or "healthy",
         summary=(data.summary or "").strip() or None,
     )
@@ -487,7 +513,8 @@ def get_portal_property(
     user: User = Depends(get_portal_user),
 ):
     prop = assert_property_access(db, user, property_id)
-    return serialize_property_summary(db, prop)
+    include_sensitive = canonical_role(user.role) in ("property_owner", "property_manager", "super_admin")
+    return serialize_property_summary(db, prop, include_sensitive=include_sensitive)
 
 
 @router.patch("/properties/{property_id}")
@@ -507,12 +534,16 @@ def update_portal_property(
         "title",
         "property_type",
         "district",
+        "ownership_scope",
         "address",
         "floors",
         "total_units_override",
         "year_built",
         "total_area_sqft",
         "makani_number",
+        "title_deed_number",
+        "master_community",
+        "dewa_premise_number",
     )
     if c_role == "property_manager":
         attempted = [f for f in owner_only_fields if getattr(data, f) is not None]
@@ -539,13 +570,20 @@ def update_portal_property(
         prop.address = data.address.strip() or None
 
     for field in (
+        "ownership_scope",
         "floors",
         "total_units_override",
         "year_built",
         "total_area_sqft",
         "makani_number",
+        "title_deed_number",
+        "master_community",
         "cooling_system",
+        "dewa_premise_number",
         "amc_status",
+        "amc_expiry_date",
+        "security_desk_phone",
+        "emergency_access_notes",
         "maintenance_status",
         "health_score",
         "risk_level",
@@ -705,6 +743,7 @@ def invite_property_manager(
         profile.specialization = data.specialization.strip()
     if data.certifications:
         profile.certifications = data.certifications.strip()
+    sync_role_table(db, manager)
 
     assignments: List[ManagerAssignment] = []
     for prop in owned_props:

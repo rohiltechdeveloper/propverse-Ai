@@ -67,13 +67,22 @@ class PropertyDetailMeta(Base):
         Integer, ForeignKey("properties.id", ondelete="CASCADE"), primary_key=True
     )
     district: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    ownership_scope: Mapped[Optional[str]] = mapped_column(
+        String(40), nullable=True, default="full_building"
+    )
     floors: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     total_units_override: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     year_built: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     total_area_sqft: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     makani_number: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    title_deed_number: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    master_community: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     cooling_system: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    dewa_premise_number: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     amc_status: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    amc_expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    security_desk_phone: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    emergency_access_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     maintenance_status: Mapped[str] = mapped_column(String(40), default="healthy")
     health_score: Mapped[int] = mapped_column(Integer, default=100)
     risk_level: Mapped[str] = mapped_column(String(20), default="low")
@@ -519,3 +528,112 @@ class RevokedToken(Base):
     )
     revoked_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# 7. Dedicated Role Tables (Synced with Shared `users` Auth Identity Table)
+# ---------------------------------------------------------------------------
+
+class Owner(Base):
+    """Dedicated Property Owner table linked 1:1 with `users.id`."""
+
+    __tablename__ = "owners"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150), unique=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    company_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    rera_owner_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, default="Dubai, UAE")
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Dubai")
+    approval_threshold_aed: Mapped[float] = mapped_column(Numeric(12, 2), default=5000.00)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class PropertyManager(Base):
+    """Dedicated Property Manager table linked 1:1 with `users.id`."""
+
+    __tablename__ = "property_managers"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150), unique=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    company_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    certification_id: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    specialization: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    certifications: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    managed_years: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bio: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, default="Dubai, UAE")
+    timezone: Mapped[str] = mapped_column(String(64), default="Asia/Dubai")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class Tenant(Base):
+    """Dedicated Tenant table linked 1:1 with `users.id`."""
+
+    __tablename__ = "tenants"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150), unique=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class Technician(Base):
+    """Dedicated Technician table linked 1:1 with `users.id`."""
+
+    __tablename__ = "technicians"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150), unique=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    service_type: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    service_area: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    experience_years: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    available: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class AIInsightSnapshot(Base):
+    """Cached real Predictive Maintenance Agent output per property (advisory-only)."""
+
+    __tablename__ = "ai_insights_snapshots"
+    __table_args__ = (
+        Index("ix_ais_property_created", "property_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    triggered_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    history_status: Mapped[str] = mapped_column(String(32), default="analyzed")
+    analyzed_record_count: Mapped[int] = mapped_column(Integer, default=0)
+    excluded_cancelled_count: Mapped[int] = mapped_column(Integer, default=0)
+    recommendations_json: Mapped[str] = mapped_column(Text)  # JSON array stored portably across MySQL/SQLite
+    advisory_only: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)

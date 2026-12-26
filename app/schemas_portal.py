@@ -19,6 +19,27 @@ class PortalLoginIn(BaseModel):
     password: str = Field(min_length=1)
 
 
+class PortalOwnerRegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+    company_name: Optional[str] = Field(default=None, max_length=160)
+    rera_id: Optional[str] = Field(default=None, max_length=80)
+    city: Optional[str] = Field(default="Dubai, UAE", max_length=100)
+
+
+class PortalManagerRegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+    company_name: Optional[str] = Field(default=None, max_length=160)
+    rera_id: Optional[str] = Field(default=None, max_length=80)
+    specialization: Optional[str] = Field(default=None, max_length=200)
+    city: Optional[str] = Field(default="Dubai, UAE", max_length=100)
+
+
 class PortalProfileUpdateIn(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     phone: Optional[str] = Field(default=None, max_length=30)
@@ -47,6 +68,9 @@ class PortalPropertyCreateIn(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     property_type: str = Field(min_length=1, max_length=50)
     district: str = Field(min_length=1, max_length=100)
+    ownership_scope: Optional[
+        Literal["single_unit", "multi_unit", "full_building"]
+    ] = "full_building"
     address: Optional[str] = Field(default=None, max_length=500)
     owner_id: Optional[int] = None  # Honored for super_admin only
     floors: Optional[int] = Field(default=None, ge=1, le=200)
@@ -54,8 +78,14 @@ class PortalPropertyCreateIn(BaseModel):
     year_built: Optional[int] = Field(default=None, ge=1900, le=2100)
     total_area_sqft: Optional[int] = Field(default=None, ge=1)
     makani_number: Optional[str] = Field(default=None, max_length=40)
+    title_deed_number: Optional[str] = Field(default=None, max_length=80)
+    master_community: Optional[str] = Field(default=None, max_length=120)
     cooling_system: Optional[str] = Field(default=None, max_length=120)
+    dewa_premise_number: Optional[str] = Field(default=None, max_length=40)
     amc_status: Optional[str] = Field(default=None, max_length=120)
+    amc_expiry_date: Optional[date] = None
+    security_desk_phone: Optional[str] = Field(default=None, max_length=40)
+    emergency_access_notes: Optional[str] = Field(default=None, max_length=2000)
     maintenance_status: Optional[
         Literal["healthy", "watchlist", "attention_required", "critical"]
     ] = "healthy"
@@ -68,14 +98,23 @@ class PortalPropertyUpdateIn(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     property_type: Optional[str] = Field(default=None, min_length=1, max_length=50)
     district: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    ownership_scope: Optional[
+        Literal["single_unit", "multi_unit", "full_building"]
+    ] = None
     address: Optional[str] = Field(default=None, max_length=500)
     floors: Optional[int] = Field(default=None, ge=1, le=200)
     total_units_override: Optional[int] = Field(default=None, ge=0, le=5000)
     year_built: Optional[int] = Field(default=None, ge=1900, le=2100)
     total_area_sqft: Optional[int] = Field(default=None, ge=1)
     makani_number: Optional[str] = Field(default=None, max_length=40)
+    title_deed_number: Optional[str] = Field(default=None, max_length=80)
+    master_community: Optional[str] = Field(default=None, max_length=120)
     cooling_system: Optional[str] = Field(default=None, max_length=120)
+    dewa_premise_number: Optional[str] = Field(default=None, max_length=40)
     amc_status: Optional[str] = Field(default=None, max_length=120)
+    amc_expiry_date: Optional[date] = None
+    security_desk_phone: Optional[str] = Field(default=None, max_length=40)
+    emergency_access_notes: Optional[str] = Field(default=None, max_length=2000)
     maintenance_status: Optional[
         Literal["healthy", "watchlist", "attention_required", "critical"]
     ] = None

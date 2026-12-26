@@ -22,7 +22,11 @@ from app.owner_manager_models import (
     ManagerAssignment,
     Notification,
     NotificationPreference,
+    Owner,
+    PropertyManager,
     RevokedToken,
+    Technician,
+    Tenant,
     TenantOccupancy,
     UserPortalProfile,
     utc_now,
@@ -130,6 +134,67 @@ def get_or_create_portal_profile(db: Session, user_id: int) -> UserPortalProfile
         db.add(profile)
         db.flush()
     return profile
+
+
+def sync_role_table(db: Session, user: User) -> None:
+    """Keep dedicated role table (`owners`/`property_managers`/`tenants`/`technicians`)
+    in sync with `users` + `user_portal_profiles` (works on both SQLite and MySQL).
+    """
+    profile = db.get(UserPortalProfile, user.id)
+    role_val = user.role.value if isinstance(user.role, Role) else str(user.role)
+
+    if role_val == "owner":
+        row = db.get(Owner, user.id)
+        if not row:
+            row = Owner(user_id=user.id, name=user.name, email=user.email)
+            db.add(row)
+        row.name = user.name
+        row.email = user.email
+        row.phone = user.phone
+        row.is_active = bool(user.is_active)
+        if profile:
+            row.company_name = profile.company_name
+            row.rera_owner_id = profile.rera_id
+            row.city = profile.city
+            row.timezone = profile.timezone
+            row.approval_threshold_aed = profile.approval_threshold_aed
+    elif role_val == "manager":
+        row = db.get(PropertyManager, user.id)
+        if not row:
+            row = PropertyManager(user_id=user.id, name=user.name, email=user.email)
+            db.add(row)
+        row.name = user.name
+        row.email = user.email
+        row.phone = user.phone
+        row.is_active = bool(user.is_active)
+        if profile:
+            row.company_name = profile.company_name
+            row.certification_id = profile.rera_id
+            row.specialization = profile.specialization
+            row.certifications = profile.certifications
+            row.managed_years = profile.managed_years
+            row.bio = profile.bio
+            row.city = profile.city
+            row.timezone = profile.timezone
+    elif role_val == "tenant":
+        row = db.get(Tenant, user.id)
+        if not row:
+            row = Tenant(user_id=user.id, name=user.name, email=user.email)
+            db.add(row)
+        row.name = user.name
+        row.email = user.email
+        row.phone = user.phone
+        row.is_active = bool(user.is_active)
+    elif role_val == "service_provider":
+        row = db.get(Technician, user.id)
+        if not row:
+            row = Technician(user_id=user.id, name=user.name, email=user.email)
+            db.add(row)
+        row.name = user.name
+        row.email = user.email
+        row.phone = user.phone
+        row.service_type = user.service_type
+        row.is_active = bool(user.is_active)
 
 
 def get_or_create_notification_prefs(db: Session, user_id: int) -> NotificationPreference:

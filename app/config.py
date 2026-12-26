@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     EMERGENCY_ALERT_RECIPIENT: str | None = None
     OFFER_TTL_MINUTES: int = 60
     ENABLE_AI_ROUTER: bool = True
+    PROPVERSE_AI_PATH: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

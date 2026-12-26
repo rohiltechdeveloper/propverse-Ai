@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Optional
 
+from app.config import settings
 from app.constants import SERVICE_TYPES
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 def _ensure_propverse_ai_on_path() -> Path:
     """Resolve and add the Propverse AI project root to sys.path if needed."""
-    env_override = os.getenv("PROPVERSE_AI_PATH", "").strip()
+    env_override = (os.getenv("PROPVERSE_AI_PATH") or settings.PROPVERSE_AI_PATH or "").strip()
     ai_root = (
         Path(env_override).resolve()
         if env_override

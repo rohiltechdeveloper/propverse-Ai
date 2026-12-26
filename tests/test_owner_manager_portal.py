@@ -124,6 +124,68 @@ def test_auth_login_canonical_role_threshold_and_logout_revocation(portal_ctx):
     assert c.get("/api/v1/auth/me", headers=hdr).status_code == 401
 
 
+def test_owner_self_registration_syncs_owners_table_and_blocks_duplicates(portal_ctx):
+    c = portal_ctx["client"]
+    db = portal_ctx["db"]
+
+    payload = {
+        "name": "Fatima Al Suwaidi",
+        "email": "fatima@dubai-owner.ae",
+        "phone": "+971 50 999 1122",
+        "password": "OwnerPassword!9",
+        "company_name": "Suwaidi Estates LLC",
+        "rera_id": "ORN-DXB-99012",
+        "city": "Dubai, UAE",
+    }
+    res = c.post("/api/v1/auth/register-owner", json=payload)
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["user"]["role"] == "property_owner"
+    assert body["user"]["company_name"] == "Suwaidi Estates LLC"
+    assert body["access_token"]
+
+    owner_row = db.get(owner_manager_models.Owner, body["user"]["id"])
+    assert owner_row is not None
+    assert owner_row.company_name == "Suwaidi Estates LLC"
+    assert owner_row.rera_owner_id == "ORN-DXB-99012"
+
+    # Duplicate email rejected cleanly
+    dup = c.post("/api/v1/auth/register-owner", json=payload)
+    assert dup.status_code == 409
+
+
+def test_manager_self_registration_syncs_property_managers_table_and_blocks_duplicates(portal_ctx):
+    c = portal_ctx["client"]
+    db = portal_ctx["db"]
+
+    payload = {
+        "name": "Zaid Al Hashimi",
+        "email": "zaid@dubai-ops.ae",
+        "phone": "+971 55 888 2233",
+        "password": "ManagerPassword!9",
+        "company_name": "Emirates FM Ops LLC",
+        "rera_id": "BRN-DXB-44210",
+        "specialization": "HVAC & Electrical Operations",
+        "city": "Dubai, UAE",
+    }
+    res = c.post("/api/v1/auth/register-manager", json=payload)
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["user"]["role"] == "property_manager"
+    assert body["user"]["legacy_role"] == "manager"
+    assert body["user"]["company_name"] == "Emirates FM Ops LLC"
+    assert body["access_token"]
+
+    mgr_row = db.get(owner_manager_models.PropertyManager, body["user"]["id"])
+    assert mgr_row is not None
+    assert mgr_row.company_name == "Emirates FM Ops LLC"
+    assert mgr_row.certification_id == "BRN-DXB-44210"
+    assert mgr_row.specialization == "HVAC & Electrical Operations"
+
+    dup = c.post("/api/v1/auth/register-manager", json=payload)
+    assert dup.status_code == 409
+
+
 def test_multi_owner_isolation_and_immutable_manager_history(portal_ctx):
     c = portal_ctx["client"]
     h = portal_ctx["headers"]
@@ -381,3 +443,9 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
     notifs = c.get("/api/v1/notifications", headers=h["owner_a"]).json()["items"]
     assert len(notifs) >= 1
     assert c.patch(f"/api/v1/notifications/{notifs[0]['id']}/read", headers=h["owner_a"]).status_code == 200
+
+    # AI Insights cached read returns honest empty predictive list + real property risks
+    ai_res = c.get("/api/v1/ai-insights", headers=h["owner_a"])
+    assert ai_res.status_code == 200
+    assert ai_res.json()["predictive_maintenance"] == []
+    assert len(ai_res.json()["property_risks"]) == 1

@@ -6,12 +6,14 @@ Strictly excludes rental income, rent collection, payment tracking, and accounti
 from __future__ import annotations
 
 from datetime import date
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import MaintenanceRequest, Property, User
 from app.owner_manager_deps import (
@@ -24,6 +26,7 @@ from app.owner_manager_deps import (
     require_canonical_roles,
 )
 from app.owner_manager_models import (
+    AIInsightSnapshot,
     ComplaintMeta,
     InspectionRecord,
     MaintenanceRecord,
@@ -777,3 +780,174 @@ def report_repair_performance(
         "avg_resolution_hours": avg_hours,
         "manager_activity": mgr_activity,
     }
+
+
+# ---------------------------------------------------------------------------
+# AI Insights Bridge (Caches Real Predictive Maintenance Agent Outputs)
+# ---------------------------------------------------------------------------
+
+def _serialize_ai_snapshot(snap: AIInsightSnapshot, prop_name: Optional[str]) -> Dict[str, Any]:
+    try:
+        recs = json.loads(snap.recommendations_json) if snap.recommendations_json else []
+    except (ValueError, TypeError):
+        recs = []
+    if not isinstance(recs, list):
+        recs = []
+    return {
+        "id": snap.id,
+        "property_id": snap.property_id,
+        "property_name": prop_name or f"Property #{snap.property_id}",
+        "history_status": snap.history_status,
+        "analyzed_record_count": snap.analyzed_record_count,
+        "excluded_cancelled_count": snap.excluded_cancelled_count,
+        "recommendations": recs,
+        "advisory_only": bool(snap.advisory_only),
+        "created_at": snap.created_at,
+    }
+
+
+@router.get("/ai-insights")
+def get_cached_ai_insights(
+    property_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    props = _resolve_report_properties(db, user, property_id)
+    p_names = {p.id: p.title for p in props}
+    p_ids = [p.id for p in props]
+
+    snapshots: List[Dict[str, Any]] = []
+    predictive_items: List[Dict[str, Any]] = []
+    rec_items: List[Dict[str, Any]] = []
+
+    if p_ids:
+        all_snaps = (
+            db.query(AIInsightSnapshot)
+            .filter(AIInsightSnapshot.property_id.in_(p_ids))
+            .order_by(AIInsightSnapshot.created_at.desc(), AIInsightSnapshot.id.desc())
+            .all()
+        )
+        seen_props = set()
+        for snap in all_snaps:
+            if snap.property_id in seen_props:
+                continue
+            seen_props.add(snap.property_id)
+            serialized = _serialize_ai_snapshot(snap, p_names.get(snap.property_id))
+            snapshots.append(serialized)
+            for idx, rec in enumerate(serialized["recommendations"]):
+                if not isinstance(rec, dict):
+                    continue
+                issue_label = rec.get("issue_type") or "Maintenance"
+                risk_raw = str(rec.get("risk_level") or "medium").lower()
+                risk = risk_raw if risk_raw in ("high", "medium", "low") else "medium"
+                predictive_items.append(
+                    {
+                        "id": f"ais-{snap.id}-{idx}",
+                        "property_id": snap.property_id,
+                        "property_name": serialized["property_name"],
+                        "asset_name": f"{str(issue_label).title()} System",
+                        "predicted_issue": rec.get("maintenance_pattern") or "Recurring pattern detected",
+                        "recommended_action": rec.get("suggested_preventive_action") or "Schedule inspection",
+                        "risk_level": risk,
+                        "cause_status": rec.get("cause_status"),
+                        "supporting_evidence": rec.get("supporting_evidence") or [],
+                        "supporting_complaint_ids": rec.get("supporting_complaint_ids") or [],
+                        "is_cause_confirmed": bool(rec.get("is_cause_confirmed", False)),
+                        "generated_at": snap.created_at,
+                    }
+                )
+                rec_items.append(
+                    {
+                        "id": f"rec-{snap.id}-{idx}",
+                        "property_id": snap.property_id,
+                        "property_name": serialized["property_name"],
+                        "title": rec.get("suggested_preventive_action") or "Schedule preventive inspection",
+                        "priority": "tier_1" if risk == "high" else ("tier_2" if risk == "medium" else "tier_3"),
+                        "category": str(issue_label).title(),
+                        "rationale": rec.get("maintenance_pattern") or "",
+                    }
+                )
+
+    health_data = report_property_health(property_id=property_id, db=db, user=user)
+    cmp_rep = report_complaints(property_id=property_id, db=db, user=user)
+
+    return {
+        "ai_engine_enabled": bool(settings.ENABLE_AI_ROUTER),
+        "predictive_maintenance": predictive_items,
+        "repeated_complaints": cmp_rep.get("repeated_patterns", []),
+        "property_risks": health_data.get("properties", []),
+        "recommendations": rec_items,
+        "snapshots": snapshots,
+    }
+
+
+@router.post("/properties/{property_id}/ai-insights/run", status_code=201)
+def run_property_ai_insights(
+    property_id: int,
+    max_records: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    prop = assert_property_access(db, user, property_id)
+    if not settings.ENABLE_AI_ROUTER:
+        raise HTTPException(
+            503,
+            "AI Engine is currently disabled. Set ENABLE_AI_ROUTER=true and PROPVERSE_AI_PATH in backend .env.",
+        )
+
+    from app.services.ai_predictive_service import (
+        PredictiveOverloadError,
+        PredictiveRateLimitError,
+        PredictiveServiceError,
+        enforce_predictive_rate_limit,
+        run_predictive_maintenance_for_property,
+    )
+
+    try:
+        enforce_predictive_rate_limit(user.id, property_id)
+        service_result = run_predictive_maintenance_for_property(
+            db,
+            prop,
+            max_records=max_records,
+            include_cancelled=False,
+        )
+    except PredictiveRateLimitError as exc:
+        raise HTTPException(429, str(exc))
+    except PredictiveOverloadError as exc:
+        raise HTTPException(503, str(exc))
+    except PredictiveServiceError as exc:
+        raise HTTPException(502, str(exc))
+
+    recs_payload = [
+        {
+            "property_id": item.property_id,
+            "issue_type": item.issue_type,
+            "maintenance_pattern": item.maintenance_pattern,
+            "supporting_evidence": list(item.supporting_evidence),
+            "supporting_complaint_ids": list(item.supporting_complaint_ids),
+            "risk_level": item.risk_level,
+            "suggested_preventive_action": item.suggested_preventive_action,
+            "cause_status": item.cause_status,
+            "is_cause_confirmed": bool(item.is_cause_confirmed),
+            "is_future_failure_certain": bool(item.is_future_failure_certain),
+        }
+        for item in service_result.report.recommendations
+    ]
+
+    snap = AIInsightSnapshot(
+        property_id=prop.id,
+        triggered_by_user_id=user.id,
+        history_status=service_result.history_status,
+        analyzed_record_count=service_result.analyzed_record_count,
+        excluded_cancelled_count=service_result.excluded_cancelled_count,
+        recommendations_json=json.dumps(recs_payload),
+        advisory_only=True,
+    )
+    db.add(snap)
+    db.commit()
+    db.refresh(snap)
+    return _serialize_ai_snapshot(snap, prop.title)

@@ -6,8 +6,6 @@ from app import models, pro_models, owner_manager_models  # noqa: F401  (registe
 from app.routers import (
     auth,
     properties,
-    operations,
-    services,
     portal_auth,
     owner_portal,
     manager_portal,
@@ -27,11 +25,12 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(properties.router)
-app.include_router(operations.router)
-app.include_router(services.router)
 if settings.ENABLE_AI_ROUTER:
-    from app.routers import ai  # Loaded only when AI Engine repo is configured
+    # Legacy operations/services routers depend on `tier_workflow_service` -> external AI repo
+    from app.routers import ai, operations, services
 
+    app.include_router(operations.router)
+    app.include_router(services.router)
     app.include_router(ai.router)
 app.include_router(portal_auth.router)
 app.include_router(owner_portal.router)

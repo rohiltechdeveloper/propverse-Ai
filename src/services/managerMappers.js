@@ -452,6 +452,7 @@ function resolveNotificationRoute(entityType, entityId) {
   if (entityType === 'complaint' && eid) return `/manager/complaints/${eid}`;
   if (entityType === 'repair' && eid) return `/manager/repairs/${eid}`;
   if (entityType === 'approval') return '/manager/approvals';
+  if (entityType === 'assignment') return '/manager/properties';
   if (entityType === 'property' && eid) return `/manager/properties/${eid}`;
   return '/manager/notifications';
 }

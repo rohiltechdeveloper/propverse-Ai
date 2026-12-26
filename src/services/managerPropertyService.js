@@ -71,4 +71,39 @@ export const managerPropertyService = {
     const { data } = await apiClient.get('/api/v1/manager/tenants');
     return unwrapItems(data).map(mapManagerTenant);
   },
+
+  async createTenant({ name, email, phone, password, propertyId, unitId, moveInDate }) {
+    const { data } = await apiClient.post('/api/v1/tenants', {
+      name: name.trim(),
+      email: email.trim(),
+      phone: phone?.trim() || null,
+      password: password?.trim() ? password : null,
+      property_id: Number(propertyId),
+      unit_id: unitId ? Number(unitId) : null,
+      move_in_date: moveInDate || null,
+    });
+    return data;
+  },
+
+  async getInvitations() {
+    const { data } = await apiClient.get('/api/v1/manager-assignments', {
+      params: { status: 'invited', include_history: false, page_size: 100 },
+    });
+    return unwrapItems(data).map((r) => ({
+      id: String(r.id),
+      propertyId: String(r.property_id),
+      propertyName: r.property_name || `Property #${r.property_id}`,
+      ownerName: r.owner_name || 'Property Owner',
+      status: r.status,
+      assignedAt: r.assigned_at || '',
+      notes: r.notes || '',
+    }));
+  },
+
+  async respondToInvitation(assignmentId, status) {
+    const { data } = await apiClient.patch(`/api/v1/manager-assignments/${assignmentId}`, {
+      status,
+    });
+    return data;
+  },
 };

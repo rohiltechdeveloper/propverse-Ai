@@ -6,7 +6,9 @@ import { EmptyState } from '../../components/common/EmptyState';
 import { ErrorState } from '../../components/common/ErrorState';
 import { LoadingSkeleton } from '../../components/common/LoadingSkeleton';
 import { PageHeader } from '../../components/common/PageHeader';
+import { PendingInvitationsBanner } from '../../components/manager/properties/PendingInvitationsBanner';
 import { useAsyncData } from '../../hooks/useAsyncData';
+import { managerPropertyService } from '../../services/managerPropertyService';
 import { managerService } from '../../services/managerService';
 import { cn, formatRelativeTime } from '../../utils/formatters';
 
@@ -14,6 +16,7 @@ export function Notifications() {
   const navigate = useNavigate();
   const outletCtx = useOutletContext();
   const { data: notifications, loading, error, refetch } = useAsyncData(() => managerService.getNotifications(), []);
+  const { data: invitations, refetch: refetchInvitations } = useAsyncData(() => managerPropertyService.getInvitations(), []);
   const [filter, setFilter] = useState('all');
 
   const filtered = useMemo(() => {
@@ -58,6 +61,14 @@ export function Notifications() {
             <CheckCheck className="h-4 w-4" /> Mark All Read
           </button>
         ) : null}
+      />
+
+      <PendingInvitationsBanner
+        invitations={invitations || []}
+        onResponded={async () => {
+          await Promise.all([refetchInvitations(), refetch()]);
+          outletCtx?.refreshShellData?.();
+        }}
       />
 
       <div className="flex flex-wrap gap-2">

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, LayoutGrid, List, MapPin, RotateCcw } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useOutletContext } from 'react-router-dom';
 import { EmptyState } from '../../components/common/EmptyState';
 import { ErrorState } from '../../components/common/ErrorState';
 import { FilterDropdown } from '../../components/common/FilterDropdown';
@@ -8,13 +8,19 @@ import { LoadingSkeleton } from '../../components/common/LoadingSkeleton';
 import { PageHeader } from '../../components/common/PageHeader';
 import { SearchInput } from '../../components/common/SearchInput';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { PendingInvitationsBanner } from '../../components/manager/properties/PendingInvitationsBanner';
 import { PROPERTY_TYPES } from '../../constants/domain';
 import { useAsyncData } from '../../hooks/useAsyncData';
 import { managerPropertyService } from '../../services/managerPropertyService';
 
 export function Properties() {
+  const outletCtx = useOutletContext();
   const { data: properties, loading, error, refetch } = useAsyncData(
     () => managerPropertyService.getAssignedProperties(),
+    []
+  );
+  const { data: invitations, refetch: refetchInvitations } = useAsyncData(
+    () => managerPropertyService.getInvitations(),
     []
   );
 
@@ -77,6 +83,14 @@ export function Properties() {
             </button>
           </div>
         }
+      />
+
+      <PendingInvitationsBanner
+        invitations={invitations || []}
+        onResponded={async () => {
+          await Promise.all([refetchInvitations(), refetch()]);
+          outletCtx?.refreshShellData?.();
+        }}
       />
 
       <div className="grid grid-cols-1 gap-3 rounded-xl border border-[#E2E8F0] bg-white p-4 shadow-xs sm:grid-cols-2 lg:grid-cols-5">

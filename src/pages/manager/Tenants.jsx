@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Lock, X } from 'lucide-react';
+import { Lock, UserPlus, X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { DataTable } from '../../components/common/DataTable';
 import { ErrorState } from '../../components/common/ErrorState';
@@ -8,6 +8,7 @@ import { LoadingSkeleton } from '../../components/common/LoadingSkeleton';
 import { PageHeader } from '../../components/common/PageHeader';
 import { SearchInput } from '../../components/common/SearchInput';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { CreateTenantModal } from '../../components/manager/tenants/CreateTenantModal';
 import { useAsyncData } from '../../hooks/useAsyncData';
 import { managerPropertyService } from '../../services/managerPropertyService';
 import { formatDate } from '../../utils/formatters';
@@ -15,11 +16,13 @@ import { formatDate } from '../../utils/formatters';
 export function Tenants() {
   const { data: tenants, loading, error, refetch } = useAsyncData(() => managerPropertyService.getTenants(), []);
   const { data: properties } = useAsyncData(() => managerPropertyService.getAssignedProperties(), []);
+  const { data: units, refetch: refetchUnits } = useAsyncData(() => managerPropertyService.getUnits(), []);
 
   const [search, setSearch] = useState('');
   const [propertyId, setPropertyId] = useState('all');
   const [unitFilter, setUnitFilter] = useState('all');
   const [selectedTenant, setSelectedTenant] = useState(null);
+  const [createOpen, setCreateOpen] = useState(false);
   const [page, setPage] = useState(1);
 
   const unitOptions = useMemo(() => {
@@ -62,7 +65,20 @@ export function Tenants() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Tenants" subtitle="Residents occupying units in your assigned properties. Personal data is masked for privacy compliance." />
+      <PageHeader
+        title="Tenants"
+        subtitle="Residents occupying units in your assigned properties. Create tenant login accounts and assign them to vacant units."
+        actions={
+          <button
+            type="button"
+            disabled={!(properties || []).length}
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+          >
+            <UserPlus className="h-4 w-4" /> Create Tenant
+          </button>
+        }
+      />
 
       <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-2.5 text-xs text-blue-900">
         <Lock className="h-4 w-4 shrink-0 text-[#2563EB]" />
@@ -106,6 +122,16 @@ export function Tenants() {
           </aside>
         </div>
       )}
+      <CreateTenantModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        properties={properties || []}
+        units={units || []}
+        onCreate={(payload) => managerPropertyService.createTenant(payload)}
+        onCreated={async () => {
+          await Promise.all([refetch(), refetchUnits()]);
+        }}
+      />
     </div>
   );
 }

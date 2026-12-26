@@ -10,6 +10,7 @@ import {
   MapPin,
   MessageSquareWarning,
   Pencil,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import { ErrorState } from '../../components/common/ErrorState';
 import { LoadingSkeleton } from '../../components/common/LoadingSkeleton';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { TierBadge } from '../../components/common/TierBadge';
+import { CreateTenantModal } from '../../components/properties/CreateTenantModal';
 import { useAsyncData } from '../../hooks/useAsyncData';
 import { propertyService } from '../../services/propertyService';
 import { formatCurrency, formatDate } from '../../utils/formatters';
@@ -38,6 +40,7 @@ export function PropertyDetailPage() {
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState('overview');
   const [editOpen, setEditOpen] = useState(false);
+  const [createTenantOpen, setCreateTenantOpen] = useState(false);
   const [editValues, setEditValues] = useState(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -338,6 +341,14 @@ export function PropertyDetailPage() {
                 <Lock className="h-3.5 w-3.5 text-[#2563EB]" />
                 Privacy Guard: Sensitive tenant KYC data (Emirates ID, passport, and private personal contact details) are masked for owner dashboard safety.
               </span>
+              <button
+                type="button"
+                onClick={() => setCreateTenantOpen(true)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Create Tenant Login
+              </button>
             </div>
 
             {property.units?.length === 0 ? (
@@ -610,6 +621,13 @@ export function PropertyDetailPage() {
           </div>
         </div>
       )}
+      <CreateTenantModal
+        open={createTenantOpen}
+        onClose={() => setCreateTenantOpen(false)}
+        property={property}
+        onCreate={(payload) => propertyService.createTenant(payload)}
+        onCreated={refetch}
+      />
     </div>
   );
 }

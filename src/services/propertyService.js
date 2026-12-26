@@ -113,4 +113,17 @@ export const propertyService = {
     const { data } = await apiClient.patch(`/api/v1/properties/${propertyId}`, apiPayload);
     return mapProperty(data);
   },
+
+  async createTenant({ name, email, phone, password, propertyId, unitId, moveInDate }) {
+    const { data } = await apiClient.post('/api/v1/tenants', {
+      name: name.trim(),
+      email: email.trim(),
+      phone: phone?.trim() || null,
+      password: password?.trim() ? password : null,
+      property_id: Number(propertyId),
+      unit_id: unitId ? Number(unitId) : null,
+      move_in_date: moveInDate || null,
+    });
+    return data;
+  },
 };

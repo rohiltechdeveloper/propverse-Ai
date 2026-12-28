@@ -7,19 +7,38 @@ import inspect
 import logging
 import re
 from threading import RLock
-from typing import Any, Iterator, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
 from fastapi import HTTPException
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import settings
 from app.deps import get_provider_db_skills
-from app.models import MaintenanceRequest, Property, Role, User
+from app.models import MaintenanceRequest, ManagementAuthority, Property, Role, User
+from app.owner_manager_deps import (
+    authorize_management_authority_actor,
+    canonical_role,
+    is_manager_actively_assigned,
+    lock_property_row,
+    normalize_tier,
+    property_mutex,
+    resolve_management_authority,
+)
+from app.owner_manager_models import (
+    ApprovalEvent,
+    ComplaintMeta,
+    RepairApproval,
+    RepairJob,
+    RepairStatusEvent,
+    TechnicianAssignment,
+    utc_now,
+)
 from app.pro_models import JobExtra, ProProfile
 from app.schemas_ai import (
     JobOfferOut,
+    ManagementApprovalRecordOut,
     NotificationEventOut,
     WorkflowStateOut,
 )
@@ -32,6 +51,13 @@ from app.services.ai_technician_service import (
 from app.services.ai_triage_service import (
     ComplaintTriageResult,
     compute_ai_validation_flags,
+    map_ai_severity_to_priority,
+    map_ai_to_backend_service_type,
+    run_complaint_triage,
+)
+from app.services.notification_service import (
+    dispatch_workflow_notification_events_after_commit,
+    enqueue_workflow_outbox_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -882,11 +908,241 @@ def evaluate_repair_authorization_and_finalize(
     wf["workflow_status"] = _compute_workflow_status(wf)
 
 
+def _resolve_property_authority_snapshot(
+    db: Session,
+    property_obj: Optional[Property],
+) -> tuple[Optional[str], Optional[int], Optional[str]]:
+    """Non-throwing read-only snapshot of property management authority for workflow state display."""
+    if property_obj is None:
+        return None, None, None
+    raw = property_obj.management_authority
+    authority_val = raw.value if isinstance(raw, ManagementAuthority) else str(raw or "owner")
+    if authority_val not in ("owner", "manager"):
+        authority_val = "owner"
+    try:
+        resolved = resolve_management_authority(db, property_obj.id, prop=property_obj)
+        return resolved.authority.value, resolved.authority_user_id, resolved.authority_role
+    except HTTPException:
+        if authority_val == "manager":
+            return "manager", None, "manager"
+        return "owner", property_obj.owner_id, "owner"
+
+
+def _portal_sync_for_booking(
+    db: Session,
+    booking: MaintenanceRequest,
+    extra_data: Mapping[str, Any],
+    wf: Mapping[str, Any],
+    *,
+    property_obj: Optional[Property] = None,
+    unit_id: Optional[int] = None,
+    category: Optional[str] = None,
+    actor_user: Optional[User] = None,
+) -> None:
+    """Synchronize ComplaintMeta, RepairJob, and Tier 3 RepairApproval from the authoritative workflow."""
+    tier_label = wf.get("tier")
+    tier_key = normalize_tier(tier_label) if tier_label else None
+    ai_triage = extra_data.get("ai_triage") if isinstance(extra_data.get("ai_triage"), Mapping) else {}
+    assessment = (
+        ai_triage.get("emergency_assessment")
+        if isinstance(ai_triage.get("emergency_assessment"), Mapping)
+        else {}
+    )
+    analysis = (
+        ai_triage.get("complaint_analysis")
+        if isinstance(ai_triage.get("complaint_analysis"), Mapping)
+        else {}
+    )
+    resolved_unit_id = unit_id if unit_id is not None else ai_triage.get("unit_id")
+    severity = assessment.get("severity") or analysis.get("severity")
+    is_emergency = bool(wf.get("is_emergency") or tier_key == "tier_1")
+
+    mgmt_status = wf.get("management_approval_status") or wf.get("owner_approval_status")
+    rejected = wf.get("final_assignment_status") == "rejected"
+    if rejected:
+        meta_status = "rejected"
+        repair_status = "cancelled"
+    elif booking.status == "cancelled" or wf.get("workflow_status") == "cancelled":
+        meta_status = "rejected"
+        repair_status = "cancelled"
+    elif booking.status == "completed":
+        meta_status = "completed"
+        repair_status = "completed"
+    elif booking.status == "in_progress":
+        meta_status = "in_progress"
+        repair_status = "in_progress"
+    elif booking.status == "assigned" or wf.get("final_assignment_status") == "assigned":
+        meta_status = "technician_assigned"
+        repair_status = "assigned"
+    elif wf.get("owner_approval_required") and mgmt_status == "pending":
+        meta_status = "awaiting_approval"
+        repair_status = "waiting_for_approval"
+    elif wf.get("processing_status") in ("completed", "degraded_tier1") and wf.get("initialized"):
+        meta_status = "ai_analyzed"
+        repair_status = "awaiting_assignment"
+    else:
+        meta_status = "submitted"
+        repair_status = "awaiting_assignment"
+
+    meta = db.get(ComplaintMeta, booking.id)
+    if meta is not None or booking.property_id is not None or resolved_unit_id is not None or category is not None:
+        if meta is None:
+            meta = ComplaintMeta(
+                booking_id=booking.id,
+                unit_id=resolved_unit_id,
+                category=(category or booking.service_type or "General")[:60],
+            )
+            db.add(meta)
+        elif resolved_unit_id is not None and meta.unit_id is None:
+            meta.unit_id = resolved_unit_id
+        if category:
+            meta.category = category[:60]
+        if tier_key is not None:
+            meta.tier = tier_key
+        if severity:
+            meta.severity = str(severity)[:20]
+        meta.is_emergency = is_emergency
+        meta.safety_locked = bool(tier_key == "tier_1")
+        if meta.workflow_status not in ("awaiting_verification", "verified", "rework_required", "rework_in_progress", "closed"):
+            meta.workflow_status = meta_status
+
+    repair = db.query(RepairJob).filter(RepairJob.booking_id == booking.id).first()
+    if repair is None and booking.property_id is not None:
+        repair = RepairJob(
+            booking_id=booking.id,
+            property_id=booking.property_id,
+            unit_id=resolved_unit_id,
+            technician_id=booking.assigned_to,
+            title=booking.title,
+            description=booking.description,
+            priority=tier_key or ("tier_1" if booking.priority == "urgent" else "tier_3"),
+            status=repair_status,
+        )
+        db.add(repair)
+        db.flush()
+        db.add(
+            RepairStatusEvent(
+                repair_job_id=repair.id,
+                from_status=None,
+                to_status=repair_status,
+                actor_user_id=actor_user.id if actor_user else booking.raised_by,
+                actor_role=canonical_role(actor_user.role) if actor_user else "tenant",
+                note="Repair job synchronized with authoritative workflow",
+            )
+        )
+    elif repair is not None:
+        if tier_key is not None:
+            repair.priority = tier_key
+        prev_status = repair.status
+        prev_tech = repair.technician_id
+        repair.technician_id = booking.assigned_to
+        if booking.assigned_to != prev_tech:
+            prior_tech_rows = (
+                db.query(TechnicianAssignment)
+                .filter(
+                    TechnicianAssignment.repair_job_id == repair.id,
+                    TechnicianAssignment.status == "active",
+                )
+                .all()
+            )
+            now_dt = utc_now()
+            for row in prior_tech_rows:
+                row.status = "released" if booking.assigned_to is None else "reassigned"
+                row.ended_at = now_dt
+            if booking.assigned_to is not None:
+                db.add(
+                    TechnicianAssignment(
+                        repair_job_id=repair.id,
+                        technician_id=booking.assigned_to,
+                        assigned_by_user_id=actor_user.id if actor_user else booking.raised_by,
+                        status="active",
+                        notes="Assigned via authoritative workflow",
+                        assigned_at=now_dt,
+                    )
+                )
+        if (
+            repair.status
+            not in (
+                "awaiting_verification",
+                "pending_tenant_verification",
+                "verified",
+                "rework_required",
+                "rework_in_progress",
+                "rework_completed",
+                "closed",
+            )
+            or repair_status == "cancelled"
+        ):
+            repair.status = repair_status
+        if prev_status != repair.status:
+            db.add(
+                RepairStatusEvent(
+                    repair_job_id=repair.id,
+                    from_status=prev_status,
+                    to_status=repair.status,
+                    actor_user_id=actor_user.id if actor_user else booking.raised_by,
+                    actor_role=canonical_role(actor_user.role) if actor_user else "system",
+                    note=f"Workflow synchronized repair status to {repair.status}",
+                )
+            )
+
+    if (
+        wf.get("initialized") is True
+        and tier_label == TIER_3
+        and property_obj is not None
+        and property_obj.owner_id is not None
+    ):
+        existing_appr = (
+            db.query(RepairApproval)
+            .filter(
+                RepairApproval.booking_id == booking.id,
+                RepairApproval.request_type == "tier_3_management_approval",
+            )
+            .first()
+        )
+        if existing_appr is None:
+            auth_val = wf.get("management_authority") or (
+                property_obj.management_authority.value
+                if isinstance(property_obj.management_authority, ManagementAuthority)
+                else str(property_obj.management_authority or "owner")
+            )
+            appr = RepairApproval(
+                owner_id=property_obj.owner_id,
+                property_id=property_obj.id,
+                booking_id=booking.id,
+                repair_job_id=repair.id if repair is not None else None,
+                requested_by_user_id=booking.raised_by,
+                request_type="tier_3_management_approval",
+                priority="tier_3",
+                title=f"Tier 3 Management Approval: {booking.title[:155]}",
+                description=(booking.description or booking.title or "Tier 3 maintenance approval"),
+                status="pending",
+            )
+            db.add(appr)
+            db.flush()
+            db.add(
+                ApprovalEvent(
+                    approval_id=appr.id,
+                    booking_id=booking.id,
+                    property_id=property_obj.id,
+                    event_type="created",
+                    actor_user_id=booking.raised_by,
+                    actor_role="tenant",
+                    management_authority_at_decision=auth_val,
+                    comment="Tier 3 management approval initialized",
+                )
+            )
+        elif repair is not None and existing_appr.repair_job_id is None:
+            existing_appr.repair_job_id = repair.id
+
+
 def _to_workflow_out(
     booking: MaintenanceRequest,
     wf: Mapping[str, Any],
     notifications: list[Mapping[str, Any]],
 ) -> WorkflowStateOut:
+    mgmt_approval_required = bool(wf.get("management_approval_required", wf.get("owner_approval_required", False)))
+    mgmt_approval_status = wf.get("management_approval_status") or wf.get("owner_approval_status", "not_required")
     return WorkflowStateOut(
         booking_id=booking.id,
         property_id=booking.property_id,
@@ -907,6 +1163,21 @@ def _to_workflow_out(
         owner_approval_status=wf.get("owner_approval_status", "not_required"),
         owner_approved_at=wf.get("owner_approved_at"),
         owner_approval_note=wf.get("owner_approval_note"),
+        management_authority=wf.get("management_authority"),
+        authority_user_id=wf.get("authority_user_id"),
+        authority_role=wf.get("authority_role"),
+        management_approval_required=mgmt_approval_required,
+        management_approval_status=mgmt_approval_status,
+        management_approved_by_user_id=wf.get("management_approved_by_user_id"),
+        management_approved_by_role=wf.get("management_approved_by_role"),
+        management_authority_at_decision=wf.get("management_authority_at_decision"),
+        management_approved_at=wf.get("management_approved_at") or wf.get("owner_approved_at"),
+        management_approval_note=wf.get("management_approval_note") or wf.get("owner_approval_note"),
+        approval_history=[
+            ManagementApprovalRecordOut(**item)
+            for item in wf.get("approval_history", [])
+            if isinstance(item, Mapping)
+        ],
         recommendation_status=str(wf.get("recommendation_status", "pending")),
         recommended_technician_ids=[int(i) for i in wf.get("recommended_technician_ids", [])],
         no_technician_available=bool(wf.get("no_technician_available", False)),
@@ -939,6 +1210,33 @@ def _to_workflow_out(
     )
 
 
+def _queue_workflow_outbox_event(
+    db: Session,
+    outbox_ids: Optional[list[int]],
+    *,
+    event_identifier: str,
+    event_key: str,
+    category: str,
+    property_id: Optional[int],
+    booking_id: Optional[int],
+    actor_user_id: Optional[int] = None,
+    payload: Optional[dict[str, Any]] = None,
+) -> None:
+    """Persist an idempotent durable notification outbox record during workflow commit."""
+    row = enqueue_workflow_outbox_event(
+        db,
+        event_identifier=event_identifier,
+        event_key=event_key,
+        category=category,
+        property_id=property_id,
+        booking_id=booking_id,
+        actor_user_id=actor_user_id,
+        payload=payload,
+    )
+    if row is not None and outbox_ids is not None:
+        outbox_ids.append(row.id)
+
+
 def _advance_to_next_technician(
     db: Session,
     *,
@@ -948,6 +1246,7 @@ def _advance_to_next_technician(
     wf: dict[str, Any],
     notifications: list[dict[str, Any]],
     property_obj: Optional[Property],
+    outbox_ids: Optional[list[int]] = None,
 ) -> None:
     """Re-run AI recommendation against latest DB state and offer to next un-attempted candidate."""
     offers: list[dict[str, Any]] = wf.setdefault("offers", [])
@@ -979,7 +1278,7 @@ def _advance_to_next_technician(
         None,
     )
     if next_item is not None:
-        _create_targeted_offer(
+        offer = _create_targeted_offer(
             db,
             wf,
             notifications,
@@ -990,6 +1289,21 @@ def _advance_to_next_technician(
         wf["recommendation_status"] = "generated"
         wf["no_technician_available"] = False
         wf["technician_acceptance_status"] = "pending"
+        if offer is not None:
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"technician.offer_created:{booking.id}:{offer['offer_id']}",
+                event_key="technician.offer_created",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "technician_id": next_item.technician_id,
+                    "offer_id": offer["offer_id"],
+                },
+            )
     else:
         wf["active_offer_id"] = None
         wf["active_offer_technician_id"] = None
@@ -1010,6 +1324,16 @@ def _advance_to_next_technician(
                 + (" Emergency escalation remains active." if wf["tier"] == TIER_1 else "")
             ),
         )
+        _queue_workflow_outbox_event(
+            db,
+            outbox_ids,
+            event_identifier=f"technician.no_technician_available:{booking.id}:r{attempt_round}",
+            event_key="technician.no_technician_available",
+            category="assignment",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            payload={"tier": wf.get("tier")},
+        )
 
     evaluate_repair_authorization_and_finalize(
         db, booking, wf, notifications, property_obj=property_obj
@@ -1024,6 +1348,9 @@ def initialize_tier_workflow_for_booking(
     property_obj: Optional[Property],
     triage: ComplaintTriageResult,
     is_retry: bool = False,
+    unit_id: Optional[int] = None,
+    category: Optional[str] = None,
+    outbox_ids: Optional[list[int]] = None,
 ) -> WorkflowStateOut:
     """Initialize Tier 1/2/3 workflow, notifications, recommendations, offers, and alerts idempotently."""
     with _booking_mutex(booking.id):
@@ -1032,6 +1359,9 @@ def initialize_tier_workflow_for_booking(
         existing_wf = extra_data.get("workflow") if isinstance(extra_data.get("workflow"), dict) else None
 
         tier = _validate_ai_tier(triage)
+        mgmt_authority, auth_user_id, auth_role = _resolve_property_authority_snapshot(
+            db, property_obj
+        )
 
         # Duplicate-trigger guard: if already completed and initialized, return existing state untouched.
         if (
@@ -1064,6 +1394,17 @@ def initialize_tier_workflow_for_booking(
                 "tenant_approval_status": "not_required",
                 "owner_approval_required": False,
                 "owner_approval_status": "not_required",
+                "management_authority": mgmt_authority,
+                "authority_user_id": auth_user_id,
+                "authority_role": auth_role,
+                "management_approval_required": False,
+                "management_approval_status": "not_required",
+                "management_approved_by_user_id": None,
+                "management_approved_by_role": None,
+                "management_authority_at_decision": None,
+                "management_approved_at": None,
+                "management_approval_note": None,
+                "approval_history": [],
                 "recommendation_status": "pending",
                 "recommended_technician_ids": [],
                 "no_technician_available": False,
@@ -1089,6 +1430,26 @@ def initialize_tier_workflow_for_booking(
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db,
+                booking,
+                extra_data,
+                failed_wf,
+                property_obj=property_obj,
+                unit_id=unit_id,
+                category=category,
+            )
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"complaint.registered:{booking.id}",
+                event_key="complaint.registered",
+                category="complaint",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=booking.raised_by,
+                payload={"tier": None, "management_authority": mgmt_authority},
+            )
             return _to_workflow_out(booking, failed_wf, notifications)
 
         # If Tier 1 already initialized on a previous ai_failed safety-floor pass and now retried
@@ -1145,6 +1506,15 @@ def initialize_tier_workflow_for_booking(
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db,
+                booking,
+                extra_data,
+                existing_wf,
+                property_obj=property_obj,
+                unit_id=unit_id,
+                category=category,
+            )
             return _to_workflow_out(booking, existing_wf, notifications)
 
         is_tier1 = tier == TIER_1
@@ -1180,6 +1550,17 @@ def initialize_tier_workflow_for_booking(
             "owner_approval_status": "pending" if is_tier3 else "not_required",
             "owner_approved_at": None,
             "owner_approval_note": None,
+            "management_authority": mgmt_authority,
+            "authority_user_id": auth_user_id,
+            "authority_role": auth_role,
+            "management_approval_required": is_tier3,
+            "management_approval_status": "pending" if is_tier3 else "not_required",
+            "management_approved_by_user_id": None,
+            "management_approved_by_role": None,
+            "management_authority_at_decision": None,
+            "management_approved_at": None,
+            "management_approval_note": None,
+            "approval_history": [],
             "recommendation_status": "not_started_tier1_emergency" if is_tier1 else "pending",
             "recommended_technician_ids": [],
             "no_technician_available": False,
@@ -1242,6 +1623,37 @@ def initialize_tier_workflow_for_booking(
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db,
+                booking,
+                extra_data,
+                wf,
+                property_obj=property_obj,
+                unit_id=unit_id,
+                category=category,
+            )
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"complaint.registered:{booking.id}",
+                event_key="complaint.registered",
+                category="complaint",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=booking.raised_by,
+                payload={"tier": tier, "management_authority": mgmt_authority},
+            )
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"emergency.escalated:{booking.id}",
+                event_key="emergency.escalated",
+                category="emergency",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=booking.raised_by,
+                payload={"tier": tier, "management_authority": mgmt_authority},
+            )
             return _to_workflow_out(booking, wf, notifications)
 
         # Tier 2 & Tier 3: Automatic AI Technician Recommendation + targeted offer + approvals
@@ -1344,6 +1756,89 @@ def initialize_tier_workflow_for_booking(
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db,
+            booking,
+            extra_data,
+            wf,
+            property_obj=property_obj,
+            unit_id=unit_id,
+            category=category,
+        )
+        _queue_workflow_outbox_event(
+            db,
+            outbox_ids,
+            event_identifier=f"complaint.registered:{booking.id}",
+            event_key="complaint.registered",
+            category="complaint",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=booking.raised_by,
+            payload={"tier": tier, "management_authority": mgmt_authority},
+        )
+        _queue_workflow_outbox_event(
+            db,
+            outbox_ids,
+            event_identifier=f"complaint.classified:{booking.id}:{tier}",
+            event_key="complaint.classified",
+            category="complaint",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=booking.raised_by,
+            payload={"tier": tier, "management_authority": mgmt_authority},
+        )
+        _queue_workflow_outbox_event(
+            db,
+            outbox_ids,
+            event_identifier=f"tenant.approval_required:{booking.id}",
+            event_key="tenant.approval_required",
+            category="approval",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=booking.raised_by,
+            payload={"tier": tier, "management_authority": mgmt_authority},
+        )
+        if wf.get("offers"):
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"technician.offer_created:{booking.id}:{wf['active_offer_id']}",
+                event_key="technician.offer_created",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=booking.raised_by,
+                payload={
+                    "tier": tier,
+                    "management_authority": mgmt_authority,
+                    "technician_id": wf.get("active_offer_technician_id"),
+                    "offer_id": wf.get("active_offer_id"),
+                },
+            )
+            if is_tier3:
+                _queue_workflow_outbox_event(
+                    db,
+                    outbox_ids,
+                    event_identifier=f"management.approval_required:{booking.id}",
+                    event_key="management.approval_required",
+                    category="approval",
+                    property_id=booking.property_id,
+                    booking_id=booking.id,
+                    actor_user_id=booking.raised_by,
+                    payload={"tier": tier, "management_authority": mgmt_authority},
+                )
+        elif wf.get("no_technician_available"):
+            _queue_workflow_outbox_event(
+                db,
+                outbox_ids,
+                event_identifier=f"technician.no_technician_available:{booking.id}:r0",
+                event_key="technician.no_technician_available",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=booking.raised_by,
+                payload={"tier": tier, "management_authority": mgmt_authority},
+            )
         return _to_workflow_out(booking, wf, notifications)
 
 
@@ -1401,7 +1896,7 @@ def _authorize_workflow_viewer(
         return
     if user.role == Role.manager:
         prop = db.get(Property, booking.property_id) if booking.property_id is not None else None
-        if prop is None or prop.manager_id != user.id:
+        if prop is None or not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(status_code=403, detail="You do not manage this property")
         return
     if user.role == Role.service_provider:
@@ -1483,9 +1978,301 @@ def record_tenant_approval(
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db,
+            booking,
+            extra_data,
+            wf,
+            property_obj=prop,
+            actor_user=user,
+        )
+        ten_outbox_ids: list[int] = []
+        _queue_workflow_outbox_event(
+            db,
+            ten_outbox_ids,
+            event_identifier=f"tenant.approval_completed:{booking.id}:{decision}",
+            event_key="tenant.approval_completed",
+            category="complaint" if wf.get("tier") == TIER_2 else "approval",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=user.id,
+            payload={"tier": wf.get("tier"), "decision": decision},
+        )
+        if wf.get("repair_authorized") and booking.assigned_to is not None:
+            _queue_workflow_outbox_event(
+                db,
+                ten_outbox_ids,
+                event_identifier=f"technician.assigned:{booking.id}:{booking.assigned_to}",
+                event_key="technician.assigned",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=user.id,
+                payload={"tier": wf.get("tier"), "technician_id": booking.assigned_to},
+            )
         db.commit()
         db.refresh(booking)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=ten_outbox_ids)
         return _to_workflow_out(booking, wf, notifications)
+
+
+def record_management_approval(
+    db: Session,
+    booking_id: int,
+    user: User,
+    *,
+    decision: str,
+    note: Optional[str] = None,
+    expected_approval_id: Optional[int] = None,
+) -> WorkflowStateOut:
+    """Authority-aware management approval/rejection (Owner for Type A; active Manager for Type B)."""
+    booking_peek = db.get(MaintenanceRequest, booking_id)
+    if booking_peek is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    if user.role not in (Role.owner, Role.manager):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the authorized property owner or assigned active manager can submit management approvals",
+        )
+
+    @contextmanager
+    def _noop_ctx():
+        yield
+
+    prop_ctx = (
+        property_mutex(booking_peek.property_id)
+        if booking_peek.property_id is not None
+        else _noop_ctx()
+    )
+
+    with prop_ctx:
+        locked_prop = (
+            lock_property_row(db, booking_peek.property_id)
+            if booking_peek.property_id is not None
+            else None
+        )
+        with _booking_mutex(booking_id):
+            booking, extra_row, extra_data, wf, notifications = _load_locked_workflow(
+                db, booking_id
+            )
+            prop = (
+                locked_prop
+                if locked_prop is not None
+                else (db.get(Property, booking.property_id) if booking.property_id is not None else None)
+            )
+            # Revalidate Management Authority inside the locked transaction (Property -> ManagerAssignment -> Booking).
+            auth_res = authorize_management_authority_actor(
+                db, booking.property_id, user, prop=prop
+            )
+
+            if booking.status in ("completed", "cancelled") or wf.get("workflow_status") == "cancelled":
+                raise HTTPException(status_code=409, detail=f"Booking is already {booking.status}")
+            if bool(wf.get("repair_authorized")) or booking.status in ("assigned", "in_progress"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot modify management approval after repair authorization or booking assignment",
+                )
+            if wf.get("tier") is None:
+                raise HTTPException(status_code=409, detail="AI triage must complete before approval")
+            if not wf.get("owner_approval_required"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Management approval is not required for {wf.get('tier')}",
+                )
+            if not wf.get("offers"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Tier 3 requires creating a technician job offer before management approval",
+                )
+            if wf.get("tenant_approval_required") and wf.get("tenant_approval_status") == "rejected":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Booking was already rejected by the tenant",
+                )
+
+            existing_decision = wf.get("management_approval_status")
+            if (
+                existing_decision in ("approved", "rejected")
+                or wf.get("owner_approval_status") in ("approved", "rejected")
+            ):
+                current_final = (
+                    existing_decision
+                    if existing_decision in ("approved", "rejected")
+                    else wf.get("owner_approval_status")
+                )
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Management approval decision is already finalized as {current_final}",
+                )
+
+            decided_dt = utc_now()
+            decided_iso = decided_dt.isoformat()
+            cleaned_note = (note or "").strip() or None
+
+            wf["owner_approval_status"] = decision
+            wf["owner_approved_at"] = decided_iso
+            wf["owner_approval_note"] = cleaned_note
+            wf["management_authority"] = auth_res.authority.value
+            wf["authority_user_id"] = auth_res.authority_user_id
+            wf["authority_role"] = auth_res.authority_role
+            wf["management_approval_required"] = True
+            wf["management_approval_status"] = decision
+            wf["management_approved_by_user_id"] = user.id
+            wf["management_approved_by_role"] = auth_res.authority_role
+            wf["management_authority_at_decision"] = auth_res.authority.value
+            wf["management_approved_at"] = decided_iso
+            wf["management_approval_note"] = cleaned_note
+
+            approval_row: Optional[RepairApproval] = None
+            if expected_approval_id is not None:
+                approval_row = (
+                    db.query(RepairApproval)
+                    .filter(
+                        RepairApproval.id == expected_approval_id,
+                        RepairApproval.booking_id == booking.id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
+            if approval_row is None:
+                approval_row = (
+                    db.query(RepairApproval)
+                    .filter(
+                        RepairApproval.booking_id == booking.id,
+                        RepairApproval.request_type == "tier_3_management_approval",
+                    )
+                    .with_for_update()
+                    .first()
+                )
+            if approval_row is None and prop is not None and prop.owner_id is not None:
+                repair_row = db.query(RepairJob).filter(RepairJob.booking_id == booking.id).first()
+                approval_row = RepairApproval(
+                    owner_id=prop.owner_id,
+                    property_id=prop.id,
+                    booking_id=booking.id,
+                    repair_job_id=repair_row.id if repair_row is not None else None,
+                    requested_by_user_id=booking.raised_by,
+                    request_type="tier_3_management_approval",
+                    priority="tier_3",
+                    title=f"Tier 3 Management Approval: {booking.title[:155]}",
+                    description=(booking.description or booking.title or "Tier 3 maintenance approval"),
+                    status="pending",
+                )
+                db.add(approval_row)
+                db.flush()
+
+            if approval_row is not None:
+                if approval_row.status in ("approved", "rejected"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Approval is already finalized as {approval_row.status}",
+                    )
+                approval_row.status = decision
+                approval_row.decided_by_user_id = user.id
+                approval_row.decided_by_role = auth_res.authority_role
+                approval_row.management_authority_at_decision = auth_res.authority.value
+                approval_row.decision_comment = cleaned_note
+                approval_row.decided_at = decided_dt
+                db.add(
+                    ApprovalEvent(
+                        approval_id=approval_row.id,
+                        booking_id=booking.id,
+                        property_id=auth_res.property_id,
+                        event_type=decision,
+                        actor_user_id=user.id,
+                        actor_role=auth_res.authority_role,
+                        management_authority_at_decision=auth_res.authority.value,
+                        comment=cleaned_note,
+                    )
+                )
+
+            history_entry = {
+                "booking_id": booking.id,
+                "property_id": auth_res.property_id,
+                "approval_id": approval_row.id if approval_row is not None else None,
+                "approved_by_user_id": user.id,
+                "approved_by_role": auth_res.authority_role,
+                "management_authority_at_decision": auth_res.authority.value,
+                "decision": decision,
+                "decided_at": decided_iso,
+                "comment": cleaned_note,
+            }
+            wf.setdefault("approval_history", []).append(history_entry)
+
+            _, tenant_email = _resolve_user_contact(db, booking.raised_by)
+            _append_notification(
+                notifications,
+                booking_id=booking.id,
+                dedup_key=f"management_approval_decision:{booking.id}:{decision}",
+                event_type=f"owner_approval_{decision}",
+                recipient_role="tenant",
+                recipient_user_id=booking.raised_by,
+                recipient_destination=tenant_email,
+                message=(
+                    f"[{wf['tier']}] Management authority ({auth_res.authority_role}) "
+                    f"{decision} booking #{booking.id}."
+                ),
+            )
+
+            evaluate_repair_authorization_and_finalize(
+                db, booking, wf, notifications, property_obj=prop
+            )
+            extra_data["workflow"] = wf
+            extra_data["notifications"] = notifications
+            extra_row.data = extra_data
+            flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db,
+                booking,
+                extra_data,
+                wf,
+                property_obj=prop,
+                actor_user=user,
+            )
+            mgmt_outbox_ids: list[int] = []
+            mgmt_ev_key = (
+                "management.approval_completed"
+                if decision == "approved"
+                else "management.approval_rejected"
+            )
+            relevant_tech_id = (
+                booking.assigned_to
+                or wf.get("accepted_technician_id")
+                or wf.get("active_offer_technician_id")
+            )
+            _queue_workflow_outbox_event(
+                db,
+                mgmt_outbox_ids,
+                event_identifier=f"{mgmt_ev_key}:{booking.id}:{decision}",
+                event_key=mgmt_ev_key,
+                category="approval",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=user.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "decision": decision,
+                    "technician_id": relevant_tech_id,
+                    "management_authority": auth_res.authority.value,
+                },
+            )
+            if wf.get("repair_authorized") and booking.assigned_to is not None:
+                _queue_workflow_outbox_event(
+                    db,
+                    mgmt_outbox_ids,
+                    event_identifier=f"technician.assigned:{booking.id}:{booking.assigned_to}",
+                    event_key="technician.assigned",
+                    category="assignment",
+                    property_id=booking.property_id,
+                    booking_id=booking.id,
+                    actor_user_id=user.id,
+                    payload={"tier": wf.get("tier"), "technician_id": booking.assigned_to},
+                )
+            db.commit()
+            db.refresh(booking)
+            dispatch_workflow_notification_events_after_commit(db, event_ids=mgmt_outbox_ids)
+            return _to_workflow_out(booking, wf, notifications)
 
 
 def record_owner_approval(
@@ -1496,62 +2283,10 @@ def record_owner_approval(
     decision: str,
     note: Optional[str] = None,
 ) -> WorkflowStateOut:
-    if user.role != Role.owner:
-        raise HTTPException(status_code=403, detail="Only the property owner can submit owner approval")
-
-    with _booking_mutex(booking_id):
-        booking, extra_row, extra_data, wf, notifications = _load_locked_workflow(db, booking_id)
-        prop = db.get(Property, booking.property_id) if booking.property_id is not None else None
-        if prop is None or prop.owner_id != user.id:
-            raise HTTPException(status_code=403, detail="You do not own this property")
-        if booking.status in ("completed", "cancelled") or wf.get("workflow_status") == "cancelled":
-            raise HTTPException(status_code=409, detail=f"Booking is already {booking.status}")
-        if bool(wf.get("repair_authorized")) or booking.status in ("assigned", "in_progress"):
-            raise HTTPException(
-                status_code=409,
-                detail="Cannot modify owner approval after repair authorization or booking assignment",
-            )
-        if wf.get("tier") is None:
-            raise HTTPException(status_code=409, detail="AI triage must complete before approval")
-        if not wf.get("owner_approval_required"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Owner approval is not required for {wf.get('tier')}",
-            )
-        if not wf.get("offers"):
-            raise HTTPException(
-                status_code=409,
-                detail="Tier 3 requires creating a technician job offer before owner approval",
-            )
-        if wf.get("owner_approval_status") == "rejected" and decision == "approved":
-            raise HTTPException(status_code=409, detail="Rejected owner approval cannot be approved")
-
-        wf["owner_approval_status"] = decision
-        wf["owner_approved_at"] = _utc_now_iso()
-        wf["owner_approval_note"] = note
-
-        _, tenant_email = _resolve_user_contact(db, booking.raised_by)
-        _append_notification(
-            notifications,
-            booking_id=booking.id,
-            dedup_key=f"owner_approval_decision:{booking.id}:{decision}",
-            event_type=f"owner_approval_{decision}",
-            recipient_role="tenant",
-            recipient_user_id=booking.raised_by,
-            recipient_destination=tenant_email,
-            message=f"[{wf['tier']}] Property owner {decision} booking #{booking.id}.",
-        )
-
-        evaluate_repair_authorization_and_finalize(
-            db, booking, wf, notifications, property_obj=prop
-        )
-        extra_data["workflow"] = wf
-        extra_data["notifications"] = notifications
-        extra_row.data = extra_data
-        flag_modified(extra_row, "data")
-        db.commit()
-        db.refresh(booking)
-        return _to_workflow_out(booking, wf, notifications)
+    """Backward-compatible wrapper delegating to authority-aware `record_management_approval`."""
+    return record_management_approval(
+        db, booking_id, user, decision=decision, note=note
+    )
 
 
 def respond_to_job_offer(
@@ -1604,6 +2339,22 @@ def respond_to_job_offer(
             active_offer["response_reason"] = reason or "Offer expired before acceptance."
             wf["job_offer_status"] = "expired"
             wf["technician_acceptance_status"] = "expired"
+            exp_outbox_ids: list[int] = []
+            _queue_workflow_outbox_event(
+                db,
+                exp_outbox_ids,
+                event_identifier=f"technician.offer_expired:{booking.id}:{active_offer['offer_id']}",
+                event_key="technician.offer_expired",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=technician.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "technician_id": technician.id,
+                    "offer_id": active_offer["offer_id"],
+                },
+            )
             _advance_to_next_technician(
                 db,
                 booking=booking,
@@ -1612,13 +2363,18 @@ def respond_to_job_offer(
                 wf=wf,
                 notifications=notifications,
                 property_obj=prop,
+                outbox_ids=exp_outbox_ids,
             )
             extra_data["workflow"] = wf
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db, booking, extra_data, wf, property_obj=prop, actor_user=technician
+            )
             db.commit()
             db.refresh(booking)
+            dispatch_workflow_notification_events_after_commit(db, event_ids=exp_outbox_ids)
             if decision == "accept":
                 raise HTTPException(status_code=409, detail="Job offer has expired and moved to next technician")
             return _to_workflow_out(booking, wf, notifications)
@@ -1666,6 +2422,34 @@ def respond_to_job_offer(
             evaluate_repair_authorization_and_finalize(
                 db, booking, wf, notifications, property_obj=prop
             )
+            offer_outbox_ids: list[int] = []
+            _queue_workflow_outbox_event(
+                db,
+                offer_outbox_ids,
+                event_identifier=f"technician.offer_accepted:{booking.id}:{active_offer['offer_id']}",
+                event_key="technician.offer_accepted",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=technician.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "technician_id": technician.id,
+                    "offer_id": active_offer["offer_id"],
+                },
+            )
+            if wf.get("repair_authorized") and booking.assigned_to == technician.id:
+                _queue_workflow_outbox_event(
+                    db,
+                    offer_outbox_ids,
+                    event_identifier=f"technician.assigned:{booking.id}:{technician.id}",
+                    event_key="technician.assigned",
+                    category="assignment",
+                    property_id=booking.property_id,
+                    booking_id=booking.id,
+                    actor_user_id=technician.id,
+                    payload={"tier": wf.get("tier"), "technician_id": technician.id},
+                )
 
         elif decision == "decline":
             active_offer["status"] = "declined"
@@ -1677,6 +2461,22 @@ def respond_to_job_offer(
             # Record decline on ProProfile under FOR UPDATE lock AFTER MaintenanceRequest -> JobExtra
             record_locked_pro_decline(db, technician.id, booking.id, commit=False)
 
+            offer_outbox_ids = []
+            _queue_workflow_outbox_event(
+                db,
+                offer_outbox_ids,
+                event_identifier=f"technician.offer_declined:{booking.id}:{active_offer['offer_id']}",
+                event_key="technician.offer_declined",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=technician.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "technician_id": technician.id,
+                    "offer_id": active_offer["offer_id"],
+                },
+            )
             _advance_to_next_technician(
                 db,
                 booking=booking,
@@ -1685,6 +2485,7 @@ def respond_to_job_offer(
                 wf=wf,
                 notifications=notifications,
                 property_obj=prop,
+                outbox_ids=offer_outbox_ids,
             )
         else:
             raise HTTPException(status_code=400, detail="Unsupported offer decision")
@@ -1693,8 +2494,12 @@ def respond_to_job_offer(
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db, booking, extra_data, wf, property_obj=prop, actor_user=technician
+        )
         db.commit()
         db.refresh(booking)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=offer_outbox_ids)
         return _to_workflow_out(booking, wf, notifications)
 
 
@@ -1719,8 +2524,12 @@ def expire_active_offer(
         if user.role in (Role.super_admin, Role.admin, Role.agent):
             pass
         elif user.role == Role.owner and prop is not None and prop.owner_id == user.id:
-            pass
-        elif user.role == Role.manager and prop is not None and prop.manager_id == user.id:
+            if prop.management_authority == ManagementAuthority.manager:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Property is manager-managed (Type B); owner has read-only oversight and cannot expire offers",
+                )
+        elif user.role == Role.manager and prop is not None and is_manager_actively_assigned(db, user.id, prop.id):
             pass
         elif user.role == Role.service_provider and int(active_offer["technician_id"]) == user.id:
             pass
@@ -1733,6 +2542,22 @@ def expire_active_offer(
         wf["job_offer_status"] = "expired"
         wf["technician_acceptance_status"] = "expired"
 
+        exp_active_outbox_ids: list[int] = []
+        _queue_workflow_outbox_event(
+            db,
+            exp_active_outbox_ids,
+            event_identifier=f"technician.offer_expired:{booking.id}:{active_offer['offer_id']}",
+            event_key="technician.offer_expired",
+            category="assignment",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=user.id,
+            payload={
+                "tier": wf.get("tier"),
+                "technician_id": int(active_offer["technician_id"]),
+                "offer_id": active_offer["offer_id"],
+            },
+        )
         _advance_to_next_technician(
             db,
             booking=booking,
@@ -1741,13 +2566,18 @@ def expire_active_offer(
             wf=wf,
             notifications=notifications,
             property_obj=prop,
+            outbox_ids=exp_active_outbox_ids,
         )
         extra_data["workflow"] = wf
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db, booking, extra_data, wf, property_obj=prop, actor_user=user
+        )
         db.commit()
         db.refresh(booking)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=exp_active_outbox_ids)
         return _to_workflow_out(booking, wf, notifications)
 
 
@@ -1810,6 +2640,21 @@ def sweep_expired_workflow_offers_for_open_bookings(
             wf["technician_acceptance_status"] = "expired"
             notifications = list(extra_data.get("notifications") or [])
             prop = db.get(Property, booking.property_id) if booking.property_id is not None else None
+            sweep_outbox_ids: list[int] = []
+            _queue_workflow_outbox_event(
+                db,
+                sweep_outbox_ids,
+                event_identifier=f"technician.offer_expired:{booking.id}:{active_offer['offer_id']}",
+                event_key="technician.offer_expired",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                payload={
+                    "tier": wf.get("tier"),
+                    "technician_id": int(active_offer["technician_id"]),
+                    "offer_id": active_offer["offer_id"],
+                },
+            )
             _advance_to_next_technician(
                 db,
                 booking=booking,
@@ -1818,12 +2663,15 @@ def sweep_expired_workflow_offers_for_open_bookings(
                 wf=wf,
                 notifications=notifications,
                 property_obj=prop,
+                outbox_ids=sweep_outbox_ids,
             )
             extra_data["workflow"] = wf
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(db, booking, extra_data, wf, property_obj=prop)
             db.commit()
+            dispatch_workflow_notification_events_after_commit(db, event_ids=sweep_outbox_ids)
 
 
 def is_open_booking_visible_in_pool(db: Session, booking_id: int, technician_id: int) -> bool:
@@ -1906,8 +2754,36 @@ def accept_workflow_job_from_pool(
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db, booking, extra_data, wf, property_obj=prop, actor_user=technician
+            )
+            pool_outbox_ids: list[int] = []
+            _queue_workflow_outbox_event(
+                db,
+                pool_outbox_ids,
+                event_identifier=f"technician.offer_accepted:{booking.id}:pool:{technician.id}",
+                event_key="technician.offer_accepted",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=technician.id,
+                payload={"tier": wf.get("tier"), "technician_id": technician.id},
+            )
+            if wf.get("repair_authorized") and booking.assigned_to == technician.id:
+                _queue_workflow_outbox_event(
+                    db,
+                    pool_outbox_ids,
+                    event_identifier=f"technician.assigned:{booking.id}:{technician.id}",
+                    event_key="technician.assigned",
+                    category="assignment",
+                    property_id=booking.property_id,
+                    booking_id=booking.id,
+                    actor_user_id=technician.id,
+                    payload={"tier": wf.get("tier"), "technician_id": technician.id},
+                )
             db.commit()
             db.refresh(booking)
+            dispatch_workflow_notification_events_after_commit(db, event_ids=pool_outbox_ids)
             return _to_workflow_out(booking, wf, notifications)
 
     return respond_to_job_offer(db, booking_id, technician, decision="accept")
@@ -2033,6 +2909,19 @@ def release_workflow_booking(
             ),
         )
 
+        rel_outbox_ids: list[int] = []
+        _queue_workflow_outbox_event(
+            db,
+            rel_outbox_ids,
+            event_identifier=f"technician.assignment_released:{booking.id}:{len(offers)}:{previous_tech_id}",
+            event_key="technician.assignment_released",
+            category="assignment",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=actor.id if actor is not None else None,
+            payload={"tier": wf.get("tier"), "technician_id": previous_tech_id},
+        )
+
         if wf.get("tier") == TIER_1:
             # Step 1 invariant: Tier 1 never dispatches technicians automatically.
             wf["job_offer_status"] = "not_started" if not offers else "released"
@@ -2052,6 +2941,7 @@ def release_workflow_booking(
                     wf=wf,
                     notifications=notifications,
                     property_obj=prop,
+                    outbox_ids=rel_outbox_ids,
                 )
             else:
                 evaluate_repair_authorization_and_finalize(
@@ -2062,9 +2952,13 @@ def release_workflow_booking(
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db, booking, extra_data, wf, property_obj=prop, actor_user=actor
+        )
         if commit:
             db.commit()
             db.refresh(booking)
+            dispatch_workflow_notification_events_after_commit(db, event_ids=rel_outbox_ids)
         return _to_workflow_out(booking, wf, notifications)
 
 
@@ -2157,9 +3051,29 @@ def cancel_workflow_booking(
         extra_data["notifications"] = notifications
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
+        _portal_sync_for_booking(
+            db, booking, extra_data, wf, property_obj=prop, actor_user=actor
+        )
+        cxl_outbox_ids: list[int] = []
+        _queue_workflow_outbox_event(
+            db,
+            cxl_outbox_ids,
+            event_identifier=f"booking.cancelled:{booking.id}",
+            event_key="booking.cancelled",
+            category="repair",
+            property_id=booking.property_id,
+            booking_id=booking.id,
+            actor_user_id=actor.id if actor is not None else None,
+            payload={
+                "tier": wf.get("tier"),
+                "technician_ids": sorted(notify_tech_ids),
+                "repair_status": "cancelled",
+            },
+        )
         if commit:
             db.commit()
             db.refresh(booking)
+            dispatch_workflow_notification_events_after_commit(db, event_ids=cxl_outbox_ids)
         return _to_workflow_out(booking, wf, notifications)
 
 
@@ -2236,6 +3150,7 @@ def assign_workflow_booking_by_staff(
         )
         wf = extra_data.get("workflow") if isinstance(extra_data, dict) else None
 
+        assign_outbox_ids: list[int] = []
         if isinstance(wf, dict) and wf.get("initialized"):
             _assert_workflow_staff_assignment_preconditions(db, booking, wf, provider)
             booking.assigned_to = provider.id
@@ -2255,6 +3170,20 @@ def assign_workflow_booking_by_staff(
             extra_data["notifications"] = notifications
             extra_row.data = extra_data
             flag_modified(extra_row, "data")
+            _portal_sync_for_booking(
+                db, booking, extra_data, wf, property_obj=prop, actor_user=provider
+            )
+            _queue_workflow_outbox_event(
+                db,
+                assign_outbox_ids,
+                event_identifier=f"technician.assigned:{booking.id}:{provider.id}",
+                event_key="technician.assigned",
+                category="assignment",
+                property_id=booking.property_id,
+                booking_id=booking.id,
+                actor_user_id=provider.id,
+                payload={"tier": wf.get("tier"), "technician_id": provider.id},
+            )
         else:
             if booking.status in ("completed", "cancelled"):
                 raise HTTPException(status_code=400, detail=f"Booking already {booking.status}")
@@ -2263,6 +3192,7 @@ def assign_workflow_booking_by_staff(
 
         db.commit()
         db.refresh(booking)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=assign_outbox_ids)
         return booking
 
 
@@ -2308,6 +3238,7 @@ def sync_recommendations_with_workflow(
         extra_data = copy.deepcopy(extra_row.data) if isinstance(extra_row.data, dict) else {}
         extra_data["technician_recommendations"] = storage_payload
 
+        rec_outbox_ids: list[int] = []
         wf = extra_data.get("workflow")
         if isinstance(wf, dict) and wf.get("initialized"):
             if wf.get("workflow_status") == "cancelled":
@@ -2347,7 +3278,7 @@ def sync_recommendations_with_workflow(
                         None,
                     )
                     if next_item is not None:
-                        _create_targeted_offer(
+                        offer = _create_targeted_offer(
                             db,
                             wf,
                             notifications,
@@ -2358,6 +3289,21 @@ def sync_recommendations_with_workflow(
                         wf["recommendation_status"] = "generated"
                         wf["no_technician_available"] = False
                         wf["technician_acceptance_status"] = "pending"
+                        if offer is not None:
+                            _queue_workflow_outbox_event(
+                                db,
+                                rec_outbox_ids,
+                                event_identifier=f"technician.offer_created:{booking.id}:{offer['offer_id']}",
+                                event_key="technician.offer_created",
+                                category="assignment",
+                                property_id=booking.property_id,
+                                booking_id=booking.id,
+                                payload={
+                                    "tier": wf.get("tier"),
+                                    "technician_id": next_item.technician_id,
+                                    "offer_id": offer["offer_id"],
+                                },
+                            )
                         if wf.get("tier") == TIER_3:
                             _append_owner_notification(
                                 db,
@@ -2371,16 +3317,208 @@ def sync_recommendations_with_workflow(
                                     f"owner approval requested for booking #{booking.id}."
                                 ),
                             )
+                            _queue_workflow_outbox_event(
+                                db,
+                                rec_outbox_ids,
+                                event_identifier=f"management.approval_required:{booking.id}",
+                                event_key="management.approval_required",
+                                category="approval",
+                                property_id=booking.property_id,
+                                booking_id=booking.id,
+                                payload={"tier": wf.get("tier")},
+                            )
                         evaluate_repair_authorization_and_finalize(
                             db, booking, wf, notifications, property_obj=prop
                         )
                         extra_data["notifications"] = notifications
 
             extra_data["workflow"] = wf
+            _portal_sync_for_booking(
+                db,
+                booking,
+                extra_data,
+                wf,
+                property_obj=(db.get(Property, booking.property_id) if booking.property_id is not None else None),
+            )
 
         extra_row.data = extra_data
         flag_modified(extra_row, "data")
         db.commit()
+        dispatch_workflow_notification_events_after_commit(db, event_ids=rec_outbox_ids)
+
+
+def build_triage_storage_payload(
+    triage: ComplaintTriageResult,
+    *,
+    unit_id: Optional[int],
+    property_id: Optional[int],
+) -> dict[str, Any]:
+    """Serialize AI triage result for persistence inside JobExtra.data['ai_triage']."""
+    requires_human_review, ai_validation_status = compute_ai_validation_flags(
+        triage.processing_status,
+        triage.contradiction_detected,
+        triage.uncertainty_detected,
+    )
+    return {
+        "processing_status": triage.processing_status,
+        "property_id": property_id,
+        "unit_id": unit_id,
+        "complaint_analysis": (
+            triage.complaint_analysis.model_dump()
+            if triage.complaint_analysis is not None
+            else None
+        ),
+        "emergency_assessment": (
+            triage.emergency_assessment.model_dump()
+            if triage.emergency_assessment is not None
+            else None
+        ),
+        "tier": triage.tier,
+        "is_emergency": triage.is_emergency,
+        "maintenance_urgency": triage.maintenance_urgency,
+        "recommended_response_window": triage.recommended_response_window,
+        "emergency_escalation_required": triage.emergency_escalation_required,
+        "owner_manager_notification_required": triage.owner_manager_notification_required,
+        "technician_response_required": triage.technician_response_required,
+        "immediate_safety_guidance": triage.immediate_safety_guidance,
+        "recommended_next_step": triage.recommended_next_step,
+        "safety_floor_applied": triage.safety_floor_applied,
+        "contradiction_detected": triage.contradiction_detected,
+        "uncertainty_detected": triage.uncertainty_detected,
+        "requires_human_review": requires_human_review,
+        "ai_validation_status": ai_validation_status,
+        "error": triage.error,
+        "triaged_at": _utc_now_iso(),
+    }
+
+
+def find_booking_by_idempotency_key(
+    db: Session,
+    *,
+    user_id: int,
+    idempotency_key: Optional[str],
+) -> Optional[MaintenanceRequest]:
+    """Find an existing booking raised by `user_id` carrying matching `idempotency_key`."""
+    cleaned = (idempotency_key or "").strip()
+    if not cleaned:
+        return None
+    recent_bookings = (
+        db.query(MaintenanceRequest)
+        .filter(MaintenanceRequest.raised_by == user_id)
+        .order_by(MaintenanceRequest.id.desc())
+        .limit(50)
+        .all()
+    )
+    if not recent_bookings:
+        return None
+    extras = (
+        db.query(JobExtra)
+        .filter(JobExtra.booking_id.in_([b.id for b in recent_bookings]))
+        .all()
+    )
+    by_id = {b.id: b for b in recent_bookings}
+    for ex in extras:
+        if isinstance(ex.data, dict) and ex.data.get("idempotency_key") == cleaned:
+            return by_id.get(ex.booking_id)
+    return None
+
+
+def execute_unified_triage_and_workflow(
+    db: Session,
+    *,
+    booking_id: int,
+    complaint_text: str,
+    resolved_property_id: Optional[int],
+    resolved_unit_id: Optional[int],
+    category: Optional[str] = None,
+    is_retry: bool = False,
+    idempotency_key: Optional[str] = None,
+    triage_runner: Optional[Callable[[str], ComplaintTriageResult]] = None,
+    workflow_initializer: Optional[Callable[..., WorkflowStateOut]] = None,
+) -> tuple[MaintenanceRequest, JobExtra, ComplaintTriageResult, WorkflowStateOut, bool]:
+    """Shared complaint triage and workflow initialization entrypoint for all complaint routes."""
+    if not db.new and not db.dirty and not db.deleted:
+        db.rollback()
+
+    # Run AI triage outside DB locks so external LLM latency never holds row locks.
+    active_triage_runner = triage_runner or run_complaint_triage
+    active_workflow_initializer = workflow_initializer or initialize_tier_workflow_for_booking
+    triage = active_triage_runner(complaint_text)
+
+    with _booking_mutex(booking_id):
+        locked_booking = _lock_booking_row(db, booking_id)
+        if locked_booking is None:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        if is_retry and locked_booking.status in ("completed", "cancelled"):
+            raise HTTPException(status_code=409, detail=f"Booking is already {locked_booking.status}")
+
+        extra_row = _get_or_create_locked_job_extra_row(db, locked_booking.id, create_if_missing=True)
+        assert extra_row is not None
+        merged_data = copy.deepcopy(extra_row.data) if isinstance(extra_row.data, dict) else {}
+        if idempotency_key:
+            merged_data["idempotency_key"] = idempotency_key.strip()
+        existing_wf = (
+            merged_data.get("workflow") if isinstance(merged_data.get("workflow"), dict) else None
+        )
+        already_completed = (
+            isinstance(existing_wf, dict)
+            and existing_wf.get("initialized") is True
+            and existing_wf.get("processing_status") == "completed"
+        )
+
+        if not already_completed:
+            if triage.complaint_analysis is not None:
+                locked_booking.service_type = map_ai_to_backend_service_type(triage.complaint_analysis)
+            if (
+                triage.tier is not None
+                or triage.emergency_assessment is not None
+                or triage.complaint_analysis is not None
+            ):
+                locked_booking.priority = map_ai_severity_to_priority(
+                    triage.emergency_assessment,
+                    triage.complaint_analysis,
+                    tier=triage.tier,
+                    maintenance_urgency=triage.maintenance_urgency,
+                )
+            merged_data["ai_triage"] = build_triage_storage_payload(
+                triage,
+                unit_id=resolved_unit_id,
+                property_id=resolved_property_id,
+            )
+            extra_row.data = merged_data
+            flag_modified(extra_row, "data")
+
+        prop_obj = (
+            db.get(Property, resolved_property_id) if resolved_property_id is not None else None
+        )
+        workflow_out = active_workflow_initializer(
+            db,
+            locked_booking,
+            extra_row,
+            property_obj=prop_obj,
+            triage=triage,
+            is_retry=is_retry,
+            unit_id=resolved_unit_id,
+            category=category,
+        )
+
+        try:
+            db.commit()
+            db.refresh(locked_booking)
+            db.refresh(extra_row)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.error(
+                "Failed to persist AI triage results for booking %s: %s",
+                locked_booking.id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Original complaint saved, but failed to persist AI triage results",
+            )
+        dispatch_workflow_notification_events_after_commit(db)
+        return locked_booking, extra_row, triage, workflow_out, already_completed
 
 
 def assert_repair_start_authorized(db: Session, booking: MaintenanceRequest) -> None:

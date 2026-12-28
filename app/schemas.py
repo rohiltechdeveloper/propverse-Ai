@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from pydantic import BaseModel, EmailStr, Field
-from app.models import Role, PropertyStatus
+from app.models import ManagementAuthority, PropertyStatus, Role
 
 
 # ---------- Auth / Users ----------
@@ -57,6 +57,20 @@ class PropertyIn(BaseModel):
     status: PropertyStatus = PropertyStatus.available
     owner_id: int | None = None
     manager_id: int | None = None
+    management_authority: ManagementAuthority = ManagementAuthority.owner
+
+
+class PropertyUpdateIn(BaseModel):
+    title: str | None = None
+    property_type: str | None = None
+    area: str | None = None
+    address: str | None = None
+    bedrooms: int | None = None
+    rent_amount: float | None = None
+    status: PropertyStatus | None = None
+    owner_id: int | None = None
+    manager_id: int | None = None
+    management_authority: ManagementAuthority | None = None
 
 
 class PropertyOut(PropertyIn):

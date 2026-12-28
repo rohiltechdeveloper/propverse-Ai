@@ -1,11 +1,16 @@
 from datetime import date, timedelta
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import or_
+from fastapi import APIRouter, Depends, Header, HTTPException
+from sqlalchemy import false, or_
 from sqlalchemy.orm import Session
 from app.constants import SERVICE_TYPES, TIME_SLOTS
 from app.database import get_db
 from app.models import (User, Role, Property, PropertyStatus, Unit, Lease,
                         Payment, MaintenanceRequest)
+from app.owner_manager_deps import (
+    get_accessible_property_ids,
+    is_manager_actively_assigned,
+)
+from app.owner_manager_models import RepairJob, TenantOccupancy
 from app.schemas import (UserOut, UnitIn, UnitOut, LeaseIn, LeaseOut, PaymentOut,
                          MaintenanceIn, MaintenanceOut, AvailableJobOut, RatingIn)
 from app.deps import (
@@ -14,6 +19,11 @@ from app.deps import (
     require_roles,
 )
 from app.pro_models import ProProfile
+from app.services.notification_service import (
+    dispatch_workflow_notification_events_after_commit,
+    enqueue_workflow_outbox_event,
+)
+from app.services.repair_verification_service import validate_repair_status_bypass_guard
 from app.services.tier_workflow_service import (
     _booking_mutex,
     _lock_booking_row,
@@ -22,6 +32,8 @@ from app.services.tier_workflow_service import (
     assign_workflow_booking_by_staff,
     cancel_workflow_booking,
     claim_open_job_locked,
+    execute_unified_triage_and_workflow,
+    find_booking_by_idempotency_key,
     has_active_workflow,
     is_open_booking_visible_in_pool,
     release_workflow_booking,
@@ -44,10 +56,11 @@ _STAFF_TRANSITIONS: dict[str, set[str]] = {
 
 
 def _assert_manager_property_access(db: Session, user: User, property_id: int | None) -> None:
-    if user.role != Role.manager or property_id is None:
+    if user.role != Role.manager:
         return
-    prop = db.get(Property, property_id)
-    if not prop or prop.manager_id != user.id:
+    if property_id is None:
+        raise HTTPException(403, "Managers cannot access bookings without an assigned property")
+    if not is_manager_actively_assigned(db, user.id, property_id):
         raise HTTPException(403, "You do not manage this property")
 
 
@@ -68,9 +81,7 @@ def list_users(role: Role | None = None, db: Session = Depends(get_db),
                user: User = Depends(require_roles(*STAFF))):
     q = db.query(User)
     if user.role == Role.manager:
-        prop_ids = [
-            p.id for p in db.query(Property.id).filter(Property.manager_id == user.id).all()
-        ]
+        prop_ids = list(get_accessible_property_ids(db, user) or ())
         allowed_ids = {user.id}
         if prop_ids:
             owner_ids = [
@@ -79,15 +90,25 @@ def list_users(role: Role | None = None, db: Session = Depends(get_db),
                 .filter(Property.id.in_(prop_ids), Property.owner_id.isnot(None))
                 .all()
             ]
-            tenant_ids = [
+            lease_tenant_ids = [
                 r[0]
                 for r in db.query(Lease.tenant_id)
                 .join(Unit, Lease.unit_id == Unit.id)
-                .filter(Unit.property_id.in_(prop_ids))
+                .filter(Unit.property_id.in_(prop_ids), Lease.is_active.is_(True))
+                .all()
+            ]
+            occ_tenant_ids = [
+                r[0]
+                for r in db.query(TenantOccupancy.tenant_id)
+                .filter(
+                    TenantOccupancy.property_id.in_(prop_ids),
+                    TenantOccupancy.status == "active",
+                )
                 .all()
             ]
             allowed_ids.update(owner_ids)
-            allowed_ids.update(tenant_ids)
+            allowed_ids.update(lease_tenant_ids)
+            allowed_ids.update(occ_tenant_ids)
         provider_ids = [
             r[0]
             for r in db.query(User.id).filter(User.role == PROVIDER, User.is_active.is_(True)).all()
@@ -106,7 +127,7 @@ def create_unit(data: UnitIn, db: Session = Depends(get_db),
     prop = db.get(Property, data.property_id)
     if not prop:
         raise HTTPException(404, "Property not found")
-    if user.role == Role.manager and prop.manager_id != user.id:
+    if user.role == Role.manager and not is_manager_actively_assigned(db, user.id, prop.id):
         raise HTTPException(403, "You do not manage this property")
     u = Unit(**data.model_dump())
     db.add(u); db.commit(); db.refresh(u)
@@ -121,7 +142,7 @@ def property_units(pid: int, db: Session = Depends(get_db),
         raise HTTPException(404, "Property not found")
     if user.role == Role.owner and prop.owner_id != user.id:
         raise HTTPException(403, "You do not own this property")
-    if user.role == Role.manager and prop.manager_id != user.id:
+    if user.role == Role.manager and not is_manager_actively_assigned(db, user.id, pid):
         raise HTTPException(403, "You do not manage this property")
     return db.query(Unit).filter_by(property_id=pid).all()
 
@@ -157,7 +178,7 @@ def create_lease(data: LeaseIn, db: Session = Depends(get_db),
     return lease
 
 
-def _lease_scope(q, user: User):
+def _lease_scope(q, user: User, db: Session | None = None):
     """Restrict lease-based queries to what this role may see."""
     if user.role == Role.tenant:
         return q.filter(Lease.tenant_id == user.id)
@@ -166,9 +187,12 @@ def _lease_scope(q, user: User):
                  .join(Property, Unit.property_id == Property.id)
                  .filter(Property.owner_id == user.id))
     if user.role == Role.manager:
+        session = db or q.session
+        prop_ids = list(get_accessible_property_ids(session, user) or ())
+        if not prop_ids:
+            return q.filter(false())
         return (q.join(Unit, Lease.unit_id == Unit.id)
-                 .join(Property, Unit.property_id == Property.id)
-                 .filter(Property.manager_id == user.id))
+                 .filter(Unit.property_id.in_(prop_ids)))
     return q
 
 
@@ -176,7 +200,7 @@ def _lease_scope(q, user: User):
 def list_leases(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if user.role == PROVIDER:
         return []
-    return _lease_scope(db.query(Lease), user).all()
+    return _lease_scope(db.query(Lease), user, db).all()
 
 
 @router.put("/leases/{lid}/end", response_model=LeaseOut)
@@ -201,7 +225,7 @@ def list_payments(status: str | None = None, db: Session = Depends(get_db),
     if user.role == PROVIDER:
         return []
     q = db.query(Payment).join(Lease, Payment.lease_id == Lease.id)
-    q = _lease_scope(q, user)
+    q = _lease_scope(q, user, db)
     rows = q.order_by(Payment.due_date).all()
     today = date.today()
     results: list[PaymentOut] = []
@@ -238,10 +262,21 @@ def mark_paid(pid: int, db: Session = Depends(get_db),
 
 # ================= BOOKINGS (service requests) =================
 @router.post("/maintenance", response_model=MaintenanceOut)
-def create_booking(data: MaintenanceIn, db: Session = Depends(get_db),
-                   user: User = Depends(get_current_user)):
+def create_booking(
+    data: MaintenanceIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
     if user.role == PROVIDER:
         raise HTTPException(403, "Providers cannot create bookings")
+    clean_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+    if clean_idem_key:
+        existing = find_booking_by_idempotency_key(
+            db, user_id=user.id, idempotency_key=clean_idem_key
+        )
+        if existing is not None:
+            return existing
     if data.property_id:
         prop = db.get(Property, data.property_id)
         if not prop:
@@ -261,7 +296,7 @@ def create_booking(data: MaintenanceIn, db: Session = Depends(get_db),
                 raise HTTPException(403, "You do not have access to this property")
         elif user.role == Role.owner and prop.owner_id != user.id:
             raise HTTPException(403, "You do not own this property")
-        elif user.role == Role.manager and prop.manager_id != user.id:
+        elif user.role == Role.manager and not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(403, "You do not manage this property")
     if not data.property_id and not (data.address or "").strip():
         raise HTTPException(400, "Address is required")
@@ -275,7 +310,20 @@ def create_booking(data: MaintenanceIn, db: Session = Depends(get_db),
         raise HTTPException(400, "The date is in the past")
 
     m = MaintenanceRequest(**data.model_dump(), raised_by=user.id)
-    db.add(m); db.commit(); db.refresh(m)
+    db.add(m)
+    db.commit()
+    db.refresh(m)
+
+    complaint_text = f"{m.title}\n{m.description}".strip() if m.description else m.title
+    m, _, _, _, _ = execute_unified_triage_and_workflow(
+        db,
+        booking_id=m.id,
+        complaint_text=complaint_text,
+        resolved_property_id=m.property_id,
+        resolved_unit_id=None,
+        is_retry=False,
+        idempotency_key=clean_idem_key,
+    )
     return m
 
 
@@ -292,9 +340,16 @@ def list_bookings(status: str | None = None, db: Session = Depends(get_db),
               .filter(or_(MaintenanceRequest.raised_by == user.id,
                           Property.owner_id == user.id)))
     elif user.role == Role.manager:
-        q = (q.outerjoin(Property, MaintenanceRequest.property_id == Property.id)
-              .filter(or_(MaintenanceRequest.raised_by == user.id,
-                          Property.manager_id == user.id)))
+        prop_ids = list(get_accessible_property_ids(db, user) or ())
+        if prop_ids:
+            q = q.filter(
+                or_(
+                    MaintenanceRequest.raised_by == user.id,
+                    MaintenanceRequest.property_id.in_(prop_ids),
+                )
+            )
+        else:
+            q = q.filter(MaintenanceRequest.raised_by == user.id)
     if status:
         q = q.filter(MaintenanceRequest.status == status)
     return q.order_by(MaintenanceRequest.id.desc()).all()
@@ -347,9 +402,36 @@ def update_status(mid: int, status: str, db: Session = Depends(get_db),
         elif status == "in_progress":
             assert_repair_start_authorized(db, m)
 
+        repair_job = db.query(RepairJob).filter(RepairJob.booking_id == m.id).first()
+        if repair_job is not None or has_active_workflow(db, m.id):
+            validate_repair_status_bypass_guard(
+                target_status=status,
+                current_repair_status=repair_job.status if repair_job is not None else None,
+                actor_role=user.role.value,
+            )
+
+        prev_status = m.status
         m.status = status
+        status_outbox_ids: list[int] = []
+        if status != prev_status and status in ("in_progress", "completed"):
+            ev_key = "repair.completion_submitted" if status == "completed" else "repair.status_changed"
+            cat = "verification" if status == "completed" else "repair"
+            row_ob = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"{ev_key}:{m.id}:{status}",
+                event_key=ev_key,
+                category=cat,
+                property_id=m.property_id,
+                booking_id=m.id,
+                actor_user_id=user.id,
+                payload={"repair_status": status, "technician_id": m.assigned_to},
+            )
+            if row_ob is not None:
+                status_outbox_ids.append(row_ob.id)
         db.commit()
         db.refresh(m)
+        if status_outbox_ids:
+            dispatch_workflow_notification_events_after_commit(db, event_ids=status_outbox_ids)
         return m
 
 
@@ -434,9 +516,7 @@ def summary(db: Session = Depends(get_db),
     mr_q = db.query(MaintenanceRequest)
 
     if user.role == Role.manager:
-        prop_ids = [
-            r[0] for r in db.query(Property.id).filter(Property.manager_id == user.id).all()
-        ]
+        prop_ids = list(get_accessible_property_ids(db, user) or ())
         if not prop_ids:
             return {
                 "total_properties": 0,
@@ -514,9 +594,7 @@ def ai_context(db: Session = Depends(get_db),
     )
 
     if user.role == Role.manager:
-        prop_ids = [
-            r[0] for r in db.query(Property.id).filter(Property.manager_id == user.id).all()
-        ]
+        prop_ids = list(get_accessible_property_ids(db, user) or ())
         if not prop_ids:
             return {
                 "overdue_payments": [],

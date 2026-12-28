@@ -13,7 +13,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Lease, MaintenanceRequest, Property, PropertyStatus, Role, Unit, User
+from app.models import (
+    Lease,
+    MaintenanceRequest,
+    ManagementAuthority,
+    Property,
+    PropertyStatus,
+    Role,
+    Unit,
+    User,
+)
 from app.owner_manager_deps import (
     assert_property_access,
     canonical_role,
@@ -22,10 +31,13 @@ from app.owner_manager_deps import (
     get_active_manager_for_property,
     get_or_create_portal_profile,
     get_portal_user,
+    lock_property_row,
     normalize_tier,
     paginate_items,
+    property_mutex,
     require_canonical_roles,
     sync_role_table,
+    validate_manager_authority_target,
 )
 from app.owner_manager_models import (
     ComplaintMeta,
@@ -144,6 +156,11 @@ def serialize_property_summary(
         "maintenance_status": detail.maintenance_status if detail else "healthy",
         "health_score": int(detail.health_score) if detail else 100,
         "risk_level": detail.risk_level if detail else "low",
+        "management_authority": (
+            prop.management_authority.value
+            if isinstance(prop.management_authority, ManagementAuthority)
+            else str(prop.management_authority or "owner")
+        ),
         "summary": detail.summary if detail else None,
         "active_manager": (
             {"id": manager.id, "name": manager.name, "email": manager.email}
@@ -257,7 +274,17 @@ def owner_dashboard(
         .filter(
             RepairJob.property_id.in_(p_ids),
             RepairJob.status.in_(
-                ("assigned", "accepted", "in_progress", "waiting_for_approval", "awaiting_verification", "rework_required")
+                (
+                    "assigned",
+                    "accepted",
+                    "in_progress",
+                    "waiting_for_approval",
+                    "awaiting_verification",
+                    "pending_tenant_verification",
+                    "rework_required",
+                    "rework_in_progress",
+                    "rework_completed",
+                )
             ),
         )
         .count()
@@ -468,6 +495,13 @@ def create_portal_property(
     owner = db.get(User, owner_id)
     if not owner:
         raise HTTPException(404, "Owner user not found")
+    if data.owner_id is not None and c_role == "super_admin" and owner.role != Role.owner:
+        raise HTTPException(400, "Referenced owner_id user must have owner role")
+    if data.management_authority == "manager":
+        raise HTTPException(
+            400,
+            "Cannot create property with management_authority='manager' before assigning an active manager",
+        )
 
     prop = Property(
         title=data.title.strip(),
@@ -476,6 +510,7 @@ def create_portal_property(
         address=(data.address or "").strip() or None,
         status=PropertyStatus.available,
         owner_id=owner_id,
+        management_authority=ManagementAuthority.owner,
     )
     db.add(prop)
     db.flush()
@@ -526,76 +561,91 @@ def update_portal_property(
         require_canonical_roles("property_owner", "property_manager", "super_admin")
     ),
 ):
-    prop = assert_property_access(db, user, property_id)
-    c_role = canonical_role(user.role)
+    with property_mutex(property_id):
+        prop = lock_property_row(db, property_id)
+        assert_property_access(db, user, property_id)
+        c_role = canonical_role(user.role)
 
-    # Property Managers may update operational fields only (never ownership or identity fields)
-    owner_only_fields = (
-        "title",
-        "property_type",
-        "district",
-        "ownership_scope",
-        "address",
-        "floors",
-        "total_units_override",
-        "year_built",
-        "total_area_sqft",
-        "makani_number",
-        "title_deed_number",
-        "master_community",
-        "dewa_premise_number",
-    )
-    if c_role == "property_manager":
-        attempted = [f for f in owner_only_fields if getattr(data, f) is not None]
-        if attempted:
-            raise HTTPException(
-                403,
-                f"Property managers cannot modify owner-level fields: {', '.join(attempted)}",
-            )
+        # Property Managers may update operational fields only (never ownership or identity fields)
+        owner_only_fields = (
+            "title",
+            "property_type",
+            "district",
+            "ownership_scope",
+            "address",
+            "floors",
+            "total_units_override",
+            "year_built",
+            "total_area_sqft",
+            "makani_number",
+            "title_deed_number",
+            "master_community",
+            "dewa_premise_number",
+            "management_authority",
+        )
+        if c_role == "property_manager":
+            attempted = [
+                f
+                for f in owner_only_fields
+                if getattr(data, f) is not None
+                or (f == "management_authority" and f in data.model_fields_set)
+            ]
+            if attempted:
+                raise HTTPException(
+                    403,
+                    f"Property managers cannot modify owner-level fields: {', '.join(attempted)}",
+                )
 
-    detail = db.get(PropertyDetailMeta, prop.id)
-    if not detail:
-        detail = PropertyDetailMeta(property_id=prop.id, district=prop.area)
-        db.add(detail)
-        db.flush()
+        if "management_authority" in data.model_fields_set:
+            if data.management_authority is None:
+                raise HTTPException(422, "management_authority cannot be null")
+            if data.management_authority == "manager":
+                validate_manager_authority_target(db, prop)
+            prop.management_authority = ManagementAuthority(data.management_authority)
 
-    if data.title is not None:
-        prop.title = data.title.strip()
-    if data.property_type is not None:
-        prop.property_type = data.property_type.strip()
-    if data.district is not None:
-        prop.area = data.district.strip()
-        detail.district = data.district.strip()
-    if data.address is not None:
-        prop.address = data.address.strip() or None
+        detail = db.get(PropertyDetailMeta, prop.id)
+        if not detail:
+            detail = PropertyDetailMeta(property_id=prop.id, district=prop.area)
+            db.add(detail)
+            db.flush()
 
-    for field in (
-        "ownership_scope",
-        "floors",
-        "total_units_override",
-        "year_built",
-        "total_area_sqft",
-        "makani_number",
-        "title_deed_number",
-        "master_community",
-        "cooling_system",
-        "dewa_premise_number",
-        "amc_status",
-        "amc_expiry_date",
-        "security_desk_phone",
-        "emergency_access_notes",
-        "maintenance_status",
-        "health_score",
-        "risk_level",
-        "summary",
-    ):
-        value = getattr(data, field)
-        if value is not None:
-            setattr(detail, field, value.strip() if isinstance(value, str) else value)
+        if data.title is not None:
+            prop.title = data.title.strip()
+        if data.property_type is not None:
+            prop.property_type = data.property_type.strip()
+        if data.district is not None:
+            prop.area = data.district.strip()
+            detail.district = data.district.strip()
+        if data.address is not None:
+            prop.address = data.address.strip() or None
 
-    db.commit()
-    db.refresh(prop)
-    return serialize_property_summary(db, prop)
+        for field in (
+            "ownership_scope",
+            "floors",
+            "total_units_override",
+            "year_built",
+            "total_area_sqft",
+            "makani_number",
+            "title_deed_number",
+            "master_community",
+            "cooling_system",
+            "dewa_premise_number",
+            "amc_status",
+            "amc_expiry_date",
+            "security_desk_phone",
+            "emergency_access_notes",
+            "maintenance_status",
+            "health_score",
+            "risk_level",
+            "summary",
+        ):
+            value = getattr(data, field)
+            if value is not None:
+                setattr(detail, field, value.strip() if isinstance(value, str) else value)
+
+        db.commit()
+        db.refresh(prop)
+        return serialize_property_summary(db, prop)
 
 
 @router.get("/properties/{property_id}/units")
@@ -720,6 +770,8 @@ def invite_property_manager(
     manager = db.query(User).filter(User.email == email).first()
     if manager and canonical_role(manager.role) != "property_manager":
         raise HTTPException(400, "A user with this email already exists with a different role")
+    if manager and not manager.is_active:
+        raise HTTPException(400, "Target property manager user is inactive")
 
     created_new = False
     if not manager:
@@ -895,58 +947,69 @@ def assign_manager_to_property(
     db: Session = Depends(get_db),
     user: User = Depends(require_canonical_roles("property_owner", "super_admin")),
 ):
-    prop = assert_property_access(db, user, property_id)
-    mgr = db.get(User, data.manager_id)
-    if not mgr or canonical_role(mgr.role) != "property_manager":
-        raise HTTPException(400, "Target user must be a property_manager")
+    with property_mutex(property_id):
+        prop = lock_property_row(db, property_id)
+        assert_property_access(db, user, property_id)
+        mgr = db.get(User, data.manager_id)
+        if not mgr or canonical_role(mgr.role) != "property_manager":
+            raise HTTPException(400, "Target user must be a property_manager")
+        if not mgr.is_active:
+            raise HTTPException(400, "Target property manager user is inactive")
 
-    active_rows = (
-        db.query(ManagerAssignment)
-        .filter(
-            ManagerAssignment.property_id == property_id,
-            ManagerAssignment.status == "active",
+        active_rows = (
+            db.query(ManagerAssignment)
+            .filter(
+                ManagerAssignment.property_id == property_id,
+                ManagerAssignment.status == "active",
+            )
+            .order_by(ManagerAssignment.id.asc())
+            .populate_existing()
+            .with_for_update()
+            .all()
         )
-        .all()
-    )
-    for existing in active_rows:
-        if existing.manager_id == data.manager_id:
-            raise HTTPException(409, "This manager is already actively assigned to the property")
+        for existing in active_rows:
+            if existing.manager_id == data.manager_id:
+                raise HTTPException(409, "This manager is already actively assigned to the property")
 
-    now = utc_now()
-    # Preserve immutable history: archive prior active row(s) instead of overwriting!
-    for existing in active_rows:
-        existing.status = "ended"
-        existing.ended_at = now
-        existing.end_reason = (data.reason or "Reassigned to another property manager").strip()
+        now = utc_now()
+        # Preserve immutable history: archive prior active row(s) and flush before inserting a new 'active' row.
+        for existing in active_rows:
+            existing.status = "ended"
+            existing.ended_at = now
+            existing.end_reason = (data.reason or "Reassigned to another property manager").strip()
+        if active_rows:
+            db.flush()
 
-    row = ManagerAssignment(
-        owner_id=prop.owner_id or user.id,
-        property_id=property_id,
-        manager_id=mgr.id,
-        status="active",
-        assigned_by_user_id=user.id,
-        assigned_at=now,
-        responded_at=now,
-        notes=(data.notes or "").strip() or None,
-    )
-    db.add(row)
-    # Mirror active manager onto legacy `properties.manager_id` for AI & mobile compatibility
-    prop.manager_id = mgr.id
-    db.flush()
+        row = ManagerAssignment(
+            owner_id=prop.owner_id or user.id,
+            property_id=property_id,
+            manager_id=mgr.id,
+            status="active",
+            assigned_by_user_id=user.id,
+            assigned_at=now,
+            responded_at=now,
+            notes=(data.notes or "").strip() or None,
+        )
+        db.add(row)
+        # Mirror active manager onto legacy `properties.manager_id` for AI & mobile compatibility.
+        # Assigning/reassigning a manager never automatically transfers management authority.
+        prop.manager_id = mgr.id
+        prop.management_authority = ManagementAuthority.owner
+        db.flush()
 
-    create_notification(
-        db,
-        user_id=mgr.id,
-        title=f"Assigned to manage {prop.title}",
-        message=f"You have been assigned as the active Property Manager for {prop.title}.",
-        notif_type="success",
-        event_key="manager_assigned",
-        entity_type="property",
-        entity_id=prop.id,
-    )
-    db.commit()
-    db.refresh(row)
-    return serialize_assignment(db, row)
+        create_notification(
+            db,
+            user_id=mgr.id,
+            title=f"Assigned to manage {prop.title}",
+            message=f"You have been assigned as the active Property Manager for {prop.title}.",
+            notif_type="success",
+            event_key="manager_assigned",
+            entity_type="property",
+            entity_id=prop.id,
+        )
+        db.commit()
+        db.refresh(row)
+        return serialize_assignment(db, row)
 
 
 @router.get("/manager-assignments")
@@ -994,59 +1057,79 @@ def update_manager_assignment(
         require_canonical_roles("property_owner", "property_manager", "super_admin")
     ),
 ):
-    row = db.get(ManagerAssignment, assignment_id)
-    if not row:
+    ref = db.get(ManagerAssignment, assignment_id)
+    if not ref:
         raise HTTPException(404, "Assignment not found")
     c_role = canonical_role(user.role)
 
-    if c_role == "property_manager":
-        if row.manager_id != user.id:
-            raise HTTPException(403, "You can only respond to your own invitations")
-        if data.status is not None:
-            if row.status != "invited":
-                raise HTTPException(409, "Only pending invitations can be accepted or declined")
-            now = utc_now()
-            prop = db.get(Property, row.property_id)
-            if data.status == "active" and prop:
-                prior_active = (
-                    db.query(ManagerAssignment)
-                    .filter(
-                        ManagerAssignment.property_id == prop.id,
-                        ManagerAssignment.status == "active",
-                        ManagerAssignment.id != row.id,
-                    )
-                    .all()
-                )
-                for p_row in prior_active:
-                    p_row.status = "ended"
-                    p_row.ended_at = now
-                    p_row.end_reason = "Replaced upon accepted manager invitation"
-                prop.manager_id = user.id
-            row.status = data.status
-            row.responded_at = now
-            if prop and prop.owner_id:
-                create_notification(
-                    db,
-                    user_id=prop.owner_id,
-                    title=f"Manager invitation {data.status}",
-                    message=f"{user.name} {data.status} the management invitation for {prop.title}.",
-                    notif_type="success" if data.status == "active" else "warning",
-                    event_key="manager_assigned",
-                    entity_type="assignment",
-                    entity_id=row.id,
-                )
-    elif c_role == "property_owner":
-        assert_property_access(db, user, row.property_id)
-        if data.status is not None:
-            raise HTTPException(403, "Use /end to archive assignments or POST to assign")
-        if data.notes is not None:
-            row.notes = data.notes.strip() or None
-    elif data.notes is not None:
-        row.notes = data.notes.strip() or None
+    with property_mutex(ref.property_id):
+        prop = lock_property_row(db, ref.property_id)
+        row = (
+            db.query(ManagerAssignment)
+            .filter(ManagerAssignment.id == assignment_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not row:
+            raise HTTPException(404, "Assignment not found")
 
-    db.commit()
-    db.refresh(row)
-    return serialize_assignment(db, row)
+        if c_role == "property_manager":
+            if row.manager_id != user.id:
+                raise HTTPException(403, "You can only respond to your own invitations")
+            if data.status is not None:
+                if row.status != "invited":
+                    raise HTTPException(409, "Only pending invitations can be accepted or declined")
+                now = utc_now()
+                if data.status == "active":
+                    if not user.is_active:
+                        raise HTTPException(400, "Target property manager user is inactive")
+                    prior_active = (
+                        db.query(ManagerAssignment)
+                        .filter(
+                            ManagerAssignment.property_id == prop.id,
+                            ManagerAssignment.status == "active",
+                            ManagerAssignment.id != row.id,
+                        )
+                        .order_by(ManagerAssignment.id.asc())
+                        .populate_existing()
+                        .with_for_update()
+                        .all()
+                    )
+                    for p_row in prior_active:
+                        p_row.status = "ended"
+                        p_row.ended_at = now
+                        p_row.end_reason = "Replaced upon accepted manager invitation"
+                    if prior_active:
+                        db.flush()
+                    prop.manager_id = user.id
+                    prop.management_authority = ManagementAuthority.owner
+                row.status = data.status
+                row.responded_at = now
+                db.flush()
+                if prop.owner_id:
+                    create_notification(
+                        db,
+                        user_id=prop.owner_id,
+                        title=f"Manager invitation {data.status}",
+                        message=f"{user.name} {data.status} the management invitation for {prop.title}.",
+                        notif_type="success" if data.status == "active" else "warning",
+                        event_key="manager_assigned",
+                        entity_type="assignment",
+                        entity_id=row.id,
+                    )
+        elif c_role == "property_owner":
+            assert_property_access(db, user, row.property_id)
+            if data.status is not None:
+                raise HTTPException(403, "Use /end to archive assignments or POST to assign")
+            if data.notes is not None:
+                row.notes = data.notes.strip() or None
+        elif data.notes is not None:
+            row.notes = data.notes.strip() or None
+
+        db.commit()
+        db.refresh(row)
+        return serialize_assignment(db, row)
 
 
 @router.post("/manager-assignments/{assignment_id}/end")
@@ -1056,34 +1139,48 @@ def end_manager_assignment(
     db: Session = Depends(get_db),
     user: User = Depends(require_canonical_roles("property_owner", "super_admin")),
 ):
-    row = db.get(ManagerAssignment, assignment_id)
-    if not row:
+    ref = db.get(ManagerAssignment, assignment_id)
+    if not ref:
         raise HTTPException(404, "Assignment not found")
-    prop = assert_property_access(db, user, row.property_id)
-    if row.status not in ("active", "invited"):
-        raise HTTPException(409, f"Assignment is already {row.status}")
 
-    was_active = row.status == "active"
-    row.status = data.status
-    row.ended_at = utc_now()
-    row.end_reason = data.end_reason.strip()
+    with property_mutex(ref.property_id):
+        prop = lock_property_row(db, ref.property_id)
+        row = (
+            db.query(ManagerAssignment)
+            .filter(ManagerAssignment.id == assignment_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not row:
+            raise HTTPException(404, "Assignment not found")
+        assert_property_access(db, user, row.property_id)
+        if row.status not in ("active", "invited"):
+            raise HTTPException(409, f"Assignment is already {row.status}")
 
-    if was_active and prop.manager_id == row.manager_id:
-        prop.manager_id = None
+        was_active = row.status == "active"
+        row.status = data.status
+        row.ended_at = utc_now()
+        row.end_reason = data.end_reason.strip()
 
-    create_notification(
-        db,
-        user_id=row.manager_id,
-        title=f"Management assignment ended: {prop.title}",
-        message=f"Your assignment for {prop.title} ended. Reason: {row.end_reason}",
-        notif_type="warning",
-        event_key="manager_ended",
-        entity_type="assignment",
-        entity_id=row.id,
-    )
-    db.commit()
-    db.refresh(row)
-    return serialize_assignment(db, row)
+        if was_active and prop.manager_id == row.manager_id:
+            prop.manager_id = None
+            prop.management_authority = ManagementAuthority.owner
+        db.flush()
+
+        create_notification(
+            db,
+            user_id=row.manager_id,
+            title=f"Management assignment ended: {prop.title}",
+            message=f"Your assignment for {prop.title} ended. Reason: {row.end_reason}",
+            notif_type="warning",
+            event_key="manager_ended",
+            entity_type="assignment",
+            entity_id=row.id,
+        )
+        db.commit()
+        db.refresh(row)
+        return serialize_assignment(db, row)
 
 
 @router.get("/properties/{property_id}/manager-assignments/history")

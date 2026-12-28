@@ -11,11 +11,12 @@ Enforces strict role-based & property-level boundaries:
 
 from __future__ import annotations
 
+import copy
 from datetime import date, datetime
 import secrets
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.constants import SERVICE_TYPES, normalize_skill_to_app
@@ -24,6 +25,7 @@ from app.models import Lease, MaintenanceRequest, Property, Role, Unit, User
 from app.owner_manager_deps import (
     assert_booking_access,
     assert_property_access,
+    authorize_management_authority_actor,
     canonical_role,
     create_notification,
     get_accessible_property_ids,
@@ -31,8 +33,10 @@ from app.owner_manager_deps import (
     get_or_create_notification_prefs,
     get_or_create_portal_profile,
     get_portal_user,
+    lock_property_row,
     normalize_tier,
     paginate_items,
+    property_mutex,
     read_ai_snapshot,
     require_canonical_roles,
     sync_role_table,
@@ -44,16 +48,45 @@ from app.owner_manager_models import (
     MaintenanceRecord,
     PropertyAsset,
     RepairApproval,
+    RepairCompletionSubmission,
     RepairJob,
     RepairStatusEvent,
     TechnicianAssignment,
     TenantOccupancy,
+    TenantRepairVerification,
     UnitDetailMeta,
     utc_now,
 )
-from app.pro_models import ProProfile
+from app.pro_models import JobExtra, ProProfile
 from app.routers.owner_portal import serialize_property_summary
 from app.security import hash_password
+from app.services.notification_service import (
+    dispatch_workflow_notification_events_after_commit,
+    enqueue_workflow_outbox_event,
+)
+from app.services.repair_verification_service import (
+    close_verified_repair,
+    get_repair_verification_history,
+    list_repair_submissions,
+    serialize_submission,
+    serialize_verification,
+    start_repair_rework,
+    submit_repair_completion,
+    submit_tenant_verification,
+    validate_repair_status_bypass_guard,
+)
+from app.services.tier_workflow_service import (
+    _booking_mutex,
+    _lock_booking_row,
+    assert_repair_start_authorized,
+    assign_workflow_booking_by_staff,
+    cancel_workflow_booking,
+    execute_unified_triage_and_workflow,
+    find_booking_by_idempotency_key,
+    has_active_workflow,
+    record_management_approval,
+    validate_staff_status_assigned_transition,
+)
 from app.schemas_portal import (
     ApprovalCreateIn,
     ApprovalDecisionIn,
@@ -62,11 +95,16 @@ from app.schemas_portal import (
     ComplaintNoteCreateIn,
     ComplaintStatusUpdateIn,
     RepairAssignIn,
+    RepairCloseIn,
+    RepairCompletionIn,
     RepairStatusUpdateIn,
     RepairVerifyIn,
+    ReworkCompletionIn,
+    ReworkStartIn,
     TenantCreateIn,
     TenantOccupancyCreateIn,
     TenantOccupancyEndIn,
+    TenantRepairVerificationIn,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["Manager Operations, Repairs & Approvals"])
@@ -74,8 +112,9 @@ router = APIRouter(prefix="/api/v1", tags=["Manager Operations, Repairs & Approv
 _TECH_ALLOWED_REPAIR_NEXT: Dict[str, set] = {
     "assigned": {"accepted", "in_progress"},
     "accepted": {"in_progress"},
-    "in_progress": {"completed", "awaiting_verification", "waiting_for_approval"},
-    "rework_required": {"in_progress", "awaiting_verification"},
+    "in_progress": {"awaiting_verification", "waiting_for_approval"},
+    "rework_required": {"rework_in_progress", "in_progress"},
+    "rework_in_progress": {"awaiting_verification"},
     "completed": {"awaiting_verification"},
 }
 
@@ -161,6 +200,7 @@ def _serialize_complaint(
         item.update(
             {
                 "ai_assessment": ai_snap["ai_triage"],
+                "workflow": ai_snap["workflow"],
                 "visual_inspection": ai_snap["visual_inspection"],
                 "evidence_images": ai_snap["repair_images"],
                 "notes": [
@@ -212,6 +252,12 @@ def _serialize_repair(
         "started_at": job.started_at,
         "completed_at": job.completed_at,
         "verified_at": job.verified_at,
+        "verified_by_user_id": job.verified_by_user_id,
+        "closed_at": job.closed_at,
+        "closed_by_user_id": job.closed_by_user_id,
+        "closure_reason": job.closure_reason,
+        "last_submission_id": job.last_submission_id,
+        "last_verification_id": job.last_verification_id,
         "created_at": job.created_at,
     }
     if include_detail:
@@ -225,6 +271,18 @@ def _serialize_repair(
             db.query(TechnicianAssignment)
             .filter(TechnicianAssignment.repair_job_id == job.id)
             .order_by(TechnicianAssignment.assigned_at.desc())
+            .all()
+        )
+        subs = (
+            db.query(RepairCompletionSubmission)
+            .filter(RepairCompletionSubmission.repair_job_id == job.id)
+            .order_by(RepairCompletionSubmission.round_number.asc(), RepairCompletionSubmission.id.asc())
+            .all()
+        )
+        vers = (
+            db.query(TenantRepairVerification)
+            .filter(TenantRepairVerification.repair_job_id == job.id)
+            .order_by(TenantRepairVerification.created_at.asc(), TenantRepairVerification.id.asc())
             .all()
         )
         ai_snap = read_ai_snapshot(db, job.booking_id)
@@ -254,6 +312,8 @@ def _serialize_repair(
                     }
                     for a in assigns
                 ],
+                "submissions": [serialize_submission(s) for s in subs],
+                "verifications": [serialize_verification(v) for v in vers],
                 "evidence_images": ai_snap["repair_images"],
                 "visual_inspection": ai_snap["visual_inspection"],
             }
@@ -290,6 +350,8 @@ def _serialize_approval(
         "ai_recommendation": row.ai_recommendation,
         "status": row.status,
         "decided_by_user_id": row.decided_by_user_id,
+        "decided_by_role": row.decided_by_role,
+        "management_authority_at_decision": row.management_authority_at_decision,
         "decision_comment": row.decision_comment,
         "decided_at": row.decided_at,
         "created_at": row.created_at,
@@ -304,9 +366,12 @@ def _serialize_approval(
         item["events"] = [
             {
                 "id": e.id,
+                "booking_id": e.booking_id,
+                "property_id": e.property_id,
                 "event_type": e.event_type,
                 "actor_user_id": e.actor_user_id,
                 "actor_role": e.actor_role,
+                "management_authority_at_decision": e.management_authority_at_decision,
                 "comment": e.comment,
                 "created_at": e.created_at,
             }
@@ -384,11 +449,25 @@ def manager_dashboard(
         db.query(RepairJob).filter(RepairJob.property_id.in_(p_ids)).all() if p_ids else []
     )
     active_repairs = sum(
-        1 for r in repairs if r.status in ("assigned", "accepted", "in_progress", "waiting_for_approval", "rework_required")
+        1
+        for r in repairs
+        if r.status
+        in (
+            "assigned",
+            "accepted",
+            "in_progress",
+            "waiting_for_approval",
+            "rework_required",
+            "rework_in_progress",
+        )
     )
     awaiting_assignment = sum(1 for r in repairs if r.status == "awaiting_assignment")
-    awaiting_verification = sum(1 for r in repairs if r.status == "awaiting_verification")
-    completed_repairs = sum(1 for r in repairs if r.status in ("completed", "verified"))
+    awaiting_verification = sum(
+        1
+        for r in repairs
+        if r.status in ("awaiting_verification", "pending_tenant_verification", "rework_completed")
+    )
+    completed_repairs = sum(1 for r in repairs if r.status in ("completed", "verified", "closed"))
 
     approvals = (
         db.query(RepairApproval)
@@ -837,7 +916,15 @@ def list_manager_technicians(
             db.query(RepairJob.id)
             .filter(
                 RepairJob.technician_id == tech.id,
-                RepairJob.status.in_(("assigned", "accepted", "in_progress", "rework_required")),
+                RepairJob.status.in_(
+                    (
+                        "assigned",
+                        "accepted",
+                        "in_progress",
+                        "rework_required",
+                        "rework_in_progress",
+                    )
+                ),
             )
             .count()
         )
@@ -845,7 +932,7 @@ def list_manager_technicians(
             db.query(RepairJob.id)
             .filter(
                 RepairJob.technician_id == tech.id,
-                RepairJob.status.in_(("completed", "verified")),
+                RepairJob.status.in_(("completed", "verified", "closed")),
             )
             .count()
         )
@@ -877,7 +964,54 @@ def create_portal_complaint(
     user: User = Depends(
         require_canonical_roles("tenant", "property_manager", "property_owner", "super_admin")
     ),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
+    clean_idem_key = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        else None
+    )
+
+    if data.booking_id is not None:
+        existing_booking = db.get(MaintenanceRequest, data.booking_id)
+        if not existing_booking:
+            raise HTTPException(404, "Complaint not found")
+        assert_booking_access(db, user, existing_booking)
+        existing_extra = db.get(JobExtra, existing_booking.id)
+        if (
+            existing_extra is not None
+            and isinstance(existing_extra.data, dict)
+            and isinstance(existing_extra.data.get("workflow"), dict)
+            and existing_extra.data["workflow"].get("initialized") is True
+            and existing_extra.data["workflow"].get("processing_status") == "completed"
+        ):
+            return _serialize_complaint(db, existing_booking, include_detail=True)
+
+        existing_meta = db.get(ComplaintMeta, existing_booking.id)
+        complaint_text = (
+            f"{existing_booking.title}\n{existing_booking.description}".strip()
+            if existing_booking.description
+            else existing_booking.title
+        )
+        booking, _, _, _, _ = execute_unified_triage_and_workflow(
+            db,
+            booking_id=existing_booking.id,
+            complaint_text=complaint_text,
+            resolved_property_id=existing_booking.property_id,
+            resolved_unit_id=existing_meta.unit_id if existing_meta else data.unit_id,
+            category=data.category.strip(),
+            is_retry=True,
+            idempotency_key=clean_idem_key,
+        )
+        return _serialize_complaint(db, booking, include_detail=True)
+
+    if clean_idem_key:
+        idem_booking = find_booking_by_idempotency_key(
+            db, user_id=user.id, idempotency_key=clean_idem_key
+        )
+        if idem_booking is not None:
+            return _serialize_complaint(db, idem_booking, include_detail=True)
+
     prop = assert_property_access(db, user, data.property_id)
     if data.unit_id is not None:
         unit = db.get(Unit, data.unit_id)
@@ -887,84 +1021,39 @@ def create_portal_complaint(
     if data.service_type != "general" and data.service_type not in SERVICE_TYPES:
         raise HTTPException(400, "Invalid service type")
 
+    # Never trust client-supplied `tier` or `is_emergency` to set authority/safety classifications.
     booking = MaintenanceRequest(
         property_id=prop.id,
         raised_by=user.id,
         title=data.title.strip(),
         description=(data.description or "").strip() or None,
-        priority="urgent" if data.is_emergency or data.tier == "tier_1" else data.priority,
+        priority="normal",
         service_type=data.service_type,
-        address=prop.address,
+        address=prop.address or f"{prop.title}, {prop.area}",
         scheduled_date=data.scheduled_date,
         time_slot=data.time_slot,
         status="open",
     )
     db.add(booking)
-    db.flush()
-
-    tier = data.tier
-    safety_locked = bool(data.is_emergency or tier == "tier_1")
-    meta = ComplaintMeta(
-        booking_id=booking.id,
-        unit_id=data.unit_id,
-        category=data.category.strip(),
-        tier=tier,
-        severity="critical" if safety_locked else None,
-        is_emergency=bool(data.is_emergency or tier == "tier_1"),
-        safety_locked=safety_locked,
-        workflow_status="submitted",
-    )
-    db.add(meta)
-
-    repair = RepairJob(
-        booking_id=booking.id,
-        property_id=prop.id,
-        unit_id=data.unit_id,
-        title=booking.title,
-        description=booking.description,
-        priority=tier or ("tier_1" if safety_locked else ("tier_2" if data.priority == "urgent" else "tier_3")),
-        status="awaiting_assignment",
-    )
-    db.add(repair)
-    db.flush()
-
-    db.add(
-        RepairStatusEvent(
-            repair_job_id=repair.id,
-            from_status=None,
-            to_status="awaiting_assignment",
-            actor_user_id=user.id,
-            actor_role=canonical_role(user.role),
-            note="Repair job opened from complaint submission",
-        )
-    )
-
-    # Notify property owner and active manager
-    if prop.owner_id and prop.owner_id != user.id:
-        create_notification(
-            db,
-            user_id=prop.owner_id,
-            title=f"{'CRITICAL: ' if safety_locked else ''}New complaint at {prop.title}",
-            message=booking.title,
-            notif_type="critical" if safety_locked else "info",
-            event_key="critical_emergency" if safety_locked else "new_complaint",
-            entity_type="complaint",
-            entity_id=booking.id,
-        )
-    active_mgr = get_active_manager_for_property(db, prop.id)
-    if active_mgr and active_mgr.id != user.id:
-        create_notification(
-            db,
-            user_id=active_mgr.id,
-            title=f"{'CRITICAL: ' if safety_locked else ''}New complaint at {prop.title}",
-            message=booking.title,
-            notif_type="critical" if safety_locked else "info",
-            event_key="critical_emergency" if safety_locked else "new_complaint",
-            entity_type="complaint",
-            entity_id=booking.id,
-        )
-
     db.commit()
+    db.refresh(booking)
+
+    complaint_text = (
+        f"{booking.title}\n{booking.description}".strip()
+        if booking.description
+        else booking.title
+    )
+    booking, _, _, _, _ = execute_unified_triage_and_workflow(
+        db,
+        booking_id=booking.id,
+        complaint_text=complaint_text,
+        resolved_property_id=prop.id,
+        resolved_unit_id=data.unit_id,
+        category=data.category.strip(),
+        is_retry=False,
+        idempotency_key=clean_idem_key,
+    )
+
     db.refresh(booking)
     return _serialize_complaint(db, booking, include_detail=True)
 
@@ -1080,44 +1169,115 @@ def update_complaint_status(
     db: Session = Depends(get_db),
     user: User = Depends(require_canonical_roles("property_manager", "super_admin")),
 ):
-    booking = db.get(MaintenanceRequest, booking_id)
-    if not booking:
-        raise HTTPException(404, "Complaint not found")
-    assert_booking_access(db, user, booking)
+    with _booking_mutex(booking_id):
+        booking = _lock_booking_row(db, booking_id)
+        if not booking:
+            raise HTTPException(404, "Complaint not found")
+        assert_booking_access(db, user, booking)
 
-    meta = db.get(ComplaintMeta, booking.id)
-    if not meta:
-        meta = ComplaintMeta(booking_id=booking.id, category=booking.service_type)
-        db.add(meta)
-        db.flush()
+        meta = db.get(ComplaintMeta, booking.id)
+        if not meta:
+            meta = ComplaintMeta(booking_id=booking.id, category=booking.service_type)
+            db.add(meta)
+            db.flush()
 
-    # Safety Lock: Never allow manual downgrade of Tier 1 critical safety incidents
-    if data.requested_tier and (meta.safety_locked or meta.tier == "tier_1"):
-        if normalize_tier(data.requested_tier) != "tier_1":
+        # Safety Lock: Never allow manual downgrade of Tier 1 or mutation of AI-classified tiers.
+        if data.requested_tier:
+            req_norm = normalize_tier(data.requested_tier)
+            cur_norm = normalize_tier(meta.tier) if meta.tier else None
+            if meta.safety_locked or cur_norm == "tier_1":
+                if req_norm != "tier_1":
+                    raise HTTPException(
+                        403,
+                        "Tier 1 critical safety complaints cannot be downgraded manually",
+                    )
+            elif has_active_workflow(db, booking.id) and cur_norm and req_norm != cur_norm:
+                raise HTTPException(
+                    403,
+                    "AI-classified complaint tiers cannot be overridden manually",
+                )
+            elif not meta.safety_locked and cur_norm is None:
+                meta.tier = req_norm
+
+        if data.status == "verified":
             raise HTTPException(
                 403,
-                "Tier 1 critical safety complaints cannot be downgraded manually",
+                "Direct verification via complaint status is disabled pending mandatory tenant verification (Step 1D)",
             )
-    if data.requested_tier and not meta.safety_locked:
-        meta.tier = normalize_tier(data.requested_tier)
 
-    meta.workflow_status = data.status
-    mapped_booking_status = _WORKFLOW_TO_BOOKING_STATUS.get(data.status)
-    if mapped_booking_status:
-        booking.status = mapped_booking_status
+        linked_repair = db.query(RepairJob).filter(RepairJob.booking_id == booking.id).first()
+        if data.status == "completed" and (linked_repair is not None or has_active_workflow(db, booking.id)):
+            validate_repair_status_bypass_guard(
+                target_status="completed",
+                current_repair_status=linked_repair.status if linked_repair is not None else None,
+                actor_role=canonical_role(user.role),
+            )
 
-    if data.note:
-        db.add(
-            ComplaintNote(
+        if data.status == "rejected":
+            cancel_workflow_booking(
+                db,
+                booking.id,
+                user,
+                reason=data.note,
+                allow_in_progress=True,
+                commit=False,
+            )
+            meta.workflow_status = "rejected"
+        else:
+            mapped_booking_status = _WORKFLOW_TO_BOOKING_STATUS.get(data.status)
+            if mapped_booking_status == "assigned" or data.status == "technician_assigned":
+                validate_staff_status_assigned_transition(db, booking)
+                booking.status = "assigned"
+            elif mapped_booking_status == "in_progress" or data.status == "in_progress":
+                assert_repair_start_authorized(db, booking)
+                booking.status = "in_progress"
+            elif data.status == "completed":
+                if booking.status != "in_progress":
+                    raise HTTPException(
+                        409,
+                        "Complaint cannot be marked completed before authorized repair is in_progress",
+                    )
+                booking.status = "completed"
+            elif data.status == "approved" and has_active_workflow(db, booking.id):
+                ex = db.get(JobExtra, booking.id)
+                wf = ex.data.get("workflow") if ex and isinstance(ex.data, dict) else {}
+                if wf.get("owner_approval_required") and wf.get("owner_approval_status") != "approved":
+                    raise HTTPException(
+                        409,
+                        "Cannot mark complaint approved before authoritative management approval",
+                    )
+            meta.workflow_status = data.status
+
+        if data.note:
+            db.add(
+                ComplaintNote(
+                    booking_id=booking.id,
+                    author_user_id=user.id,
+                    author_role=canonical_role(user.role),
+                    note=data.note.strip(),
+                    visibility="internal",
+                )
+            )
+        cmp_outbox_ids: list[int] = []
+        if data.status in ("in_progress", "completed"):
+            ev_key = "repair.completion_submitted" if data.status == "completed" else "repair.status_changed"
+            cat = "verification" if data.status == "completed" else "repair"
+            row_ob = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"{ev_key}:{booking.id}:{data.status}",
+                event_key=ev_key,
+                category=cat,
+                property_id=booking.property_id,
                 booking_id=booking.id,
-                author_user_id=user.id,
-                author_role=canonical_role(user.role),
-                note=data.note.strip(),
-                visibility="internal",
+                actor_user_id=user.id,
+                payload={"repair_status": data.status, "technician_id": booking.assigned_to},
             )
-        )
-    db.commit()
-    return _serialize_complaint(db, booking, include_detail=True)
+            if row_ob is not None:
+                cmp_outbox_ids.append(row_ob.id)
+        db.commit()
+        db.refresh(booking)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=cmp_outbox_ids or None)
+        return _serialize_complaint(db, booking, include_detail=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1197,70 +1357,37 @@ def assign_repair_technician(
     tech = db.get(User, data.technician_id)
     if not tech or canonical_role(tech.role) != "technician":
         raise HTTPException(400, "Target user must have technician role")
+    if not tech.is_active:
+        raise HTTPException(400, "Target technician user is inactive")
 
-    now = utc_now()
-    # Archive previous active technician assignment row
-    prior_rows = (
-        db.query(TechnicianAssignment)
-        .filter(
-            TechnicianAssignment.repair_job_id == job.id,
-            TechnicianAssignment.status == "active",
-        )
-        .all()
-    )
-    for prior in prior_rows:
-        prior.status = "reassigned"
-        prior.ended_at = now
+    # Enforce authoritative Tier 1/2/3 workflow approval & technician acceptance gates.
+    assign_workflow_booking_by_staff(db, job.booking_id, tech)
 
-    prev_status = job.status
-    job.technician_id = tech.id
-    job.status = "assigned"
-    if data.scheduled_at is not None:
-        job.scheduled_at = data.scheduled_at
-    if data.estimated_cost_aed is not None:
-        job.estimated_cost_aed = data.estimated_cost_aed
+    with _booking_mutex(job.booking_id):
+        job = db.query(RepairJob).filter(RepairJob.id == repair_id).with_for_update().first()
+        if not job:
+            raise HTTPException(404, "Repair job not found")
+        if data.scheduled_at is not None:
+            job.scheduled_at = data.scheduled_at
+        if data.estimated_cost_aed is not None:
+            job.estimated_cost_aed = data.estimated_cost_aed
+        if data.notes:
+            latest_assign = (
+                db.query(TechnicianAssignment)
+                .filter(
+                    TechnicianAssignment.repair_job_id == job.id,
+                    TechnicianAssignment.technician_id == tech.id,
+                    TechnicianAssignment.status == "active",
+                )
+                .order_by(TechnicianAssignment.id.desc())
+                .first()
+            )
+            if latest_assign is not None:
+                latest_assign.notes = data.notes.strip()
 
-    booking = db.get(MaintenanceRequest, job.booking_id)
-    if booking:
-        booking.assigned_to = tech.id
-        booking.status = "assigned"
-    meta = db.get(ComplaintMeta, job.booking_id)
-    if meta:
-        meta.workflow_status = "technician_assigned"
-
-    db.add(
-        TechnicianAssignment(
-            repair_job_id=job.id,
-            technician_id=tech.id,
-            assigned_by_user_id=user.id,
-            status="active",
-            notes=(data.notes or "").strip() or None,
-            assigned_at=now,
-        )
-    )
-    db.add(
-        RepairStatusEvent(
-            repair_job_id=job.id,
-            from_status=prev_status,
-            to_status="assigned",
-            actor_user_id=user.id,
-            actor_role=canonical_role(user.role),
-            note=f"Assigned technician {tech.name}",
-        )
-    )
-    create_notification(
-        db,
-        user_id=tech.id,
-        title=f"New repair assigned: {job.title}",
-        message=f"You have been assigned repair job #{job.id}.",
-        notif_type="info",
-        event_key="technician_assigned",
-        entity_type="repair",
-        entity_id=job.id,
-    )
-    db.commit()
-    db.refresh(job)
-    return _serialize_repair(db, job, include_detail=True)
+        db.commit()
+        db.refresh(job)
+        return _serialize_repair(db, job, include_detail=True)
 
 
 @router.patch("/repairs/{repair_id}/status")
@@ -1270,60 +1397,149 @@ def update_repair_status(
     db: Session = Depends(get_db),
     user: User = Depends(require_canonical_roles("property_manager", "technician", "super_admin")),
 ):
-    job = db.get(RepairJob, repair_id)
-    if not job:
+    job_peek = db.get(RepairJob, repair_id)
+    if not job_peek:
         raise HTTPException(404, "Repair job not found")
     c_role = canonical_role(user.role)
 
-    if c_role == "technician":
-        if job.technician_id != user.id:
-            raise HTTPException(403, "You can only update your assigned repair jobs")
-        allowed = _TECH_ALLOWED_REPAIR_NEXT.get(job.status, set())
-        if data.status not in allowed:
-            raise HTTPException(409, f"Cannot move repair from {job.status} to {data.status}")
-    else:
-        assert_property_access(db, user, job.property_id)
+    with _booking_mutex(job_peek.booking_id):
+        booking = _lock_booking_row(db, job_peek.booking_id)
+        job = db.query(RepairJob).filter(RepairJob.id == repair_id).with_for_update().first()
+        if not job or not booking:
+            raise HTTPException(404, "Repair job not found")
 
-    now = utc_now()
-    prev_status = job.status
-    job.status = data.status
-    if data.technician_notes is not None:
-        job.technician_notes = data.technician_notes.strip() or None
-    if data.estimated_cost_aed is not None and c_role != "technician":
-        job.estimated_cost_aed = data.estimated_cost_aed
-    if data.actual_cost_aed is not None:
-        job.actual_cost_aed = data.actual_cost_aed
-    if data.status == "in_progress" and job.started_at is None:
-        job.started_at = now
-    if data.status in ("completed", "awaiting_verification"):
-        job.completed_at = now
+        if c_role == "technician":
+            if job.technician_id != user.id:
+                raise HTTPException(403, "You can only update your assigned repair jobs")
+            allowed = _TECH_ALLOWED_REPAIR_NEXT.get(job.status, set())
+            if data.status not in allowed:
+                raise HTTPException(409, f"Cannot move repair from {job.status} to {data.status}")
+        else:
+            assert_property_access(db, user, job.property_id)
 
-    booking = db.get(MaintenanceRequest, job.booking_id)
-    if booking:
-        if data.status == "in_progress":
-            booking.status = "in_progress"
-        elif data.status == "cancelled":
-            booking.status = "cancelled"
-
-    meta = db.get(ComplaintMeta, job.booking_id)
-    if meta and data.status in ("in_progress", "awaiting_verification", "waiting_for_approval"):
-        meta.workflow_status = (
-            "awaiting_approval" if data.status == "waiting_for_approval" else data.status
-        )
-
-    db.add(
-        RepairStatusEvent(
-            repair_job_id=job.id,
-            from_status=prev_status,
-            to_status=data.status,
-            actor_user_id=user.id,
+        validate_repair_status_bypass_guard(
+            target_status=data.status,
+            current_repair_status=job.status,
             actor_role=c_role,
-            note=(data.note or "").strip() or None,
         )
-    )
-    db.commit()
-    db.refresh(job)
-    return _serialize_repair(db, job, include_detail=True)
+
+        if data.status == "assigned":
+            validate_staff_status_assigned_transition(db, booking)
+        elif data.status == "in_progress":
+            assert_repair_start_authorized(db, booking)
+        elif data.status in ("completed", "awaiting_verification"):
+            if booking.status != "in_progress" and job.status not in (
+                "in_progress",
+                "rework_required",
+                "completed",
+            ):
+                raise HTTPException(
+                    409,
+                    "Repair work must be authorized and in_progress before completion or verification",
+                )
+
+        now = utc_now()
+        prev_status = job.status
+        if data.status == "cancelled":
+            cancel_workflow_booking(
+                db, booking.id, user, reason=data.note, allow_in_progress=True, commit=False
+            )
+            job.status = "cancelled"
+        else:
+            job.status = data.status
+            if data.technician_notes is not None:
+                job.technician_notes = data.technician_notes.strip() or None
+            if data.estimated_cost_aed is not None and c_role != "technician":
+                job.estimated_cost_aed = data.estimated_cost_aed
+            if data.actual_cost_aed is not None:
+                job.actual_cost_aed = data.actual_cost_aed
+            if data.status == "in_progress":
+                booking.status = "in_progress"
+                if job.started_at is None:
+                    job.started_at = now
+            elif data.status == "completed":
+                booking.status = "completed"
+                job.completed_at = now
+            elif data.status == "awaiting_verification":
+                job.completed_at = now
+
+            meta = db.get(ComplaintMeta, job.booking_id)
+            if meta and data.status in (
+                "in_progress",
+                "completed",
+                "awaiting_verification",
+                "waiting_for_approval",
+            ):
+                meta.workflow_status = (
+                    "awaiting_approval" if data.status == "waiting_for_approval" else data.status
+                )
+
+            db.add(
+                RepairStatusEvent(
+                    repair_job_id=job.id,
+                    from_status=prev_status,
+                    to_status=data.status,
+                    actor_user_id=user.id,
+                    actor_role=c_role,
+                    note=(data.note or "").strip() or None,
+                )
+            )
+        rep_outbox_ids: list[int] = []
+        if data.status in ("in_progress", "rework_required"):
+            row_ob = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"repair.status_changed:{booking.id}:{job.id}:{data.status}:{int(job.rework_count or 0)}",
+                event_key="repair.status_changed",
+                category="verification" if data.status == "rework_required" else "repair",
+                property_id=job.property_id,
+                booking_id=booking.id,
+                actor_user_id=user.id,
+                payload={
+                    "repair_job_id": job.id,
+                    "repair_status": data.status,
+                    "technician_id": job.technician_id,
+                },
+            )
+            if row_ob is not None:
+                rep_outbox_ids.append(row_ob.id)
+        elif data.status in ("completed", "awaiting_verification"):
+            row_comp = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"repair.completion_submitted:{booking.id}:{job.id}:{int(job.rework_count or 0)}",
+                event_key="repair.completion_submitted",
+                category="verification",
+                property_id=job.property_id,
+                booking_id=booking.id,
+                actor_user_id=user.id,
+                payload={
+                    "repair_job_id": job.id,
+                    "repair_status": data.status,
+                    "technician_id": job.technician_id,
+                },
+            )
+            if row_comp is not None:
+                rep_outbox_ids.append(row_comp.id)
+            if data.status == "awaiting_verification":
+                row_ver = enqueue_workflow_outbox_event(
+                    db,
+                    event_identifier=f"repair.verification_required:{booking.id}:{job.id}:{int(job.rework_count or 0)}",
+                    event_key="repair.verification_required",
+                    category="verification",
+                    property_id=job.property_id,
+                    booking_id=booking.id,
+                    actor_user_id=user.id,
+                    payload={
+                        "repair_job_id": job.id,
+                        "repair_status": data.status,
+                        "technician_id": job.technician_id,
+                    },
+                )
+                if row_ver is not None:
+                    rep_outbox_ids.append(row_ver.id)
+        db.commit()
+        db.refresh(job)
+        dispatch_workflow_notification_events_after_commit(db, event_ids=rep_outbox_ids or None)
+        return _serialize_repair(db, job, include_detail=True)
 
 
 @router.post("/repairs/{repair_id}/verify")
@@ -1338,94 +1554,120 @@ def verify_repair_job(
     job = db.get(RepairJob, repair_id)
     if not job:
         raise HTTPException(404, "Repair job not found")
-    prop = assert_property_access(db, user, job.property_id)
+    assert_property_access(db, user, job.property_id)
 
-    if job.status != "awaiting_verification":
-        raise HTTPException(
-            409,
-            "Repair must be in awaiting_verification status before verification or rework",
-        )
-
-    now = utc_now()
-    c_role = canonical_role(user.role)
-    prev_status = job.status
-    booking = db.get(MaintenanceRequest, job.booking_id)
-    meta = db.get(ComplaintMeta, job.booking_id)
-
-    if data.approved:
-        job.status = "verified"
-        job.verified_at = now
-        job.verified_by_user_id = user.id
-        if data.actual_cost_aed is not None:
-            job.actual_cost_aed = data.actual_cost_aed
-        if booking:
-            booking.status = "completed"
-        if meta:
-            meta.workflow_status = "verified"
-
-        tech = db.get(User, job.technician_id) if job.technician_id else None
-        # Auto-append verified repair to Property Passport / Property Memory
-        db.add(
-            MaintenanceRecord(
-                property_id=job.property_id,
-                unit_id=job.unit_id,
-                booking_id=job.booking_id,
-                repair_job_id=job.id,
-                record_type="verification",
-                category=meta.category if meta else "General",
-                title=f"Verified repair: {job.title}",
-                description=(data.notes or job.technician_notes or "Verified completed repair"),
-                performed_by=tech.name if tech else None,
-                performed_at=now,
-                verification_status="verified",
-                created_by_user_id=user.id,
-            )
-        )
-        if prop.owner_id and prop.owner_id != user.id:
-            create_notification(
-                db,
-                user_id=prop.owner_id,
-                title=f"Repair verified at {prop.title}",
-                message=f"{job.title} was verified and logged to the Property Passport.",
-                notif_type="success",
-                event_key="repair_verified",
-                entity_type="repair",
-                entity_id=job.id,
-            )
-    else:
-        if not (data.notes or "").strip():
-            raise HTTPException(400, "notes are required when requesting rework")
-        job.status = "rework_required"
-        job.rework_count = int(job.rework_count or 0) + 1
-        if booking:
-            booking.status = "in_progress"
-        if meta:
-            meta.workflow_status = "in_progress"
-        if job.technician_id:
-            create_notification(
-                db,
-                user_id=job.technician_id,
-                title=f"Rework requested: {job.title}",
-                message=data.notes.strip(),
-                notif_type="warning",
-                event_key="rework_requested",
-                entity_type="repair",
-                entity_id=job.id,
-            )
-
-    db.add(
-        RepairStatusEvent(
-            repair_job_id=job.id,
-            from_status=prev_status,
-            to_status=job.status,
-            actor_user_id=user.id,
-            actor_role=c_role,
-            note=(data.notes or "").strip() or None,
-        )
+    # Phase 2 Step 2 & Step 4 safeguard: Owner/Manager cannot bypass mandatory tenant verification.
+    raise HTTPException(
+        403,
+        "Owner/Manager direct repair verification is disabled; mandatory tenant verification via /tenant-verification is required.",
     )
-    db.commit()
-    db.refresh(job)
-    return _serialize_repair(db, job, include_detail=True)
+
+
+@router.post("/repairs/{repair_id}/completion")
+def submit_repair_completion_endpoint(
+    repair_id: int,
+    data: RepairCompletionIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return submit_repair_completion(
+        db,
+        repair_id=repair_id,
+        technician=user,
+        work_summary=data.work_summary,
+        technician_notes=data.technician_notes,
+        actual_cost_aed=data.actual_cost_aed,
+        evidence_image_ids=data.evidence_image_ids,
+        require_after_evidence=True,
+        is_rework=False,
+    )
+
+
+@router.get("/repairs/{repair_id}/submissions")
+def list_repair_submissions_endpoint(
+    repair_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return list_repair_submissions(db, repair_id=repair_id, user=user)
+
+
+@router.post("/repairs/{repair_id}/tenant-verification")
+def submit_tenant_verification_endpoint(
+    repair_id: int,
+    data: TenantRepairVerificationIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return submit_tenant_verification(
+        db,
+        repair_id=repair_id,
+        tenant=user,
+        decision=data.decision,
+        rating=data.rating,
+        rejection_category=data.rejection_category,
+        reason=data.reason,
+        comments=data.comments,
+    )
+
+
+@router.get("/repairs/{repair_id}/verification-history")
+def get_repair_verification_history_endpoint(
+    repair_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return get_repair_verification_history(db, repair_id=repair_id, user=user)
+
+
+@router.post("/repairs/{repair_id}/rework/start")
+def start_repair_rework_endpoint(
+    repair_id: int,
+    data: ReworkStartIn = ReworkStartIn(),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return start_repair_rework(
+        db,
+        repair_id=repair_id,
+        technician=user,
+        notes=data.notes,
+    )
+
+
+@router.post("/repairs/{repair_id}/rework/completion")
+def submit_rework_completion_endpoint(
+    repair_id: int,
+    data: ReworkCompletionIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return submit_repair_completion(
+        db,
+        repair_id=repair_id,
+        technician=user,
+        work_summary=data.work_summary,
+        technician_notes=data.technician_notes,
+        actual_cost_aed=data.actual_cost_aed,
+        evidence_image_ids=data.evidence_image_ids,
+        require_after_evidence=True,
+        is_rework=True,
+    )
+
+
+@router.post("/repairs/{repair_id}/close")
+def close_verified_repair_endpoint(
+    repair_id: int,
+    data: RepairCloseIn = RepairCloseIn(),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return close_verified_repair(
+        db,
+        repair_id=repair_id,
+        actor=user,
+        closure_reason=data.closure_reason,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1548,47 +1790,87 @@ def _decide_approval(
     db: Session,
     user: User,
 ) -> Dict[str, Any]:
-    row = db.get(RepairApproval, approval_id)
-    if not row:
+    row_peek = db.get(RepairApproval, approval_id)
+    if not row_peek:
         raise HTTPException(404, "Approval request not found")
-    assert_property_access(db, user, row.property_id)
-
-    if row.requested_by_user_id == user.id and canonical_role(user.role) != "super_admin":
-        raise HTTPException(403, "Requesters cannot approve or decide their own requests")
-    if row.status not in ("pending", "more_info_requested"):
-        raise HTTPException(409, f"Approval is already finalized as {row.status}")
 
     cleaned_comment = (data.comment or "").strip() or None
     if comment_required and not cleaned_comment:
         raise HTTPException(400, f"A comment is required for {event_type}")
 
-    row.status = target_status
-    row.decided_by_user_id = user.id
-    row.decision_comment = cleaned_comment
-    row.decided_at = utc_now()
-
-    db.add(
-        ApprovalEvent(
-            approval_id=row.id,
-            event_type=event_type,
-            actor_user_id=user.id,
-            actor_role=canonical_role(user.role),
-            comment=cleaned_comment,
+    if (
+        row_peek.booking_id is not None
+        and row_peek.request_type == "tier_3_management_approval"
+        and has_active_workflow(db, row_peek.booking_id)
+        and target_status in ("approved", "rejected")
+    ):
+        if row_peek.status not in ("pending", "more_info_requested"):
+            raise HTTPException(409, f"Approval is already finalized as {row_peek.status}")
+        record_management_approval(
+            db,
+            row_peek.booking_id,
+            user,
+            decision=target_status,
+            note=cleaned_comment,
+            expected_approval_id=approval_id,
         )
-    )
-    create_notification(
-        db,
-        user_id=row.requested_by_user_id,
-        title=f"Approval {target_status.replace('_', ' ')}: {row.title}",
-        message=cleaned_comment or f"Owner updated approval #{row.id} to {target_status}.",
-        notif_type="success" if target_status == "approved" else "warning",
-        event_key="info_requested" if target_status == "more_info_requested" else "approval_decided",
-        entity_type="approval",
-        entity_id=row.id,
-    )
-    db.commit()
-    db.refresh(row)
-    return _serialize_approval(db, row)
+        refreshed = db.get(RepairApproval, approval_id)
+        return _serialize_approval(db, refreshed)
+
+    with property_mutex(row_peek.property_id):
+        prop = lock_property_row(db, row_peek.property_id)
+        row = (
+            db.query(RepairApproval)
+            .filter(RepairApproval.id == approval_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not row:
+            raise HTTPException(404, "Approval request not found")
+
+        auth_res = authorize_management_authority_actor(
+            db, row.property_id, user, prop=prop
+        )
+
+        if row.requested_by_user_id == user.id:
+            raise HTTPException(403, "Requesters cannot approve or decide their own requests")
+        if row.status not in ("pending", "more_info_requested"):
+            raise HTTPException(409, f"Approval is already finalized as {row.status}")
+
+        row.status = target_status
+        row.decided_by_user_id = user.id
+        if target_status in ("approved", "rejected"):
+            row.decided_by_role = auth_res.authority_role
+            row.management_authority_at_decision = auth_res.authority.value
+        row.decision_comment = cleaned_comment
+        row.decided_at = utc_now()
+
+        db.add(
+            ApprovalEvent(
+                approval_id=row.id,
+                booking_id=row.booking_id,
+                property_id=row.property_id,
+                event_type=event_type,
+                actor_user_id=user.id,
+                actor_role=auth_res.authority_role,
+                management_authority_at_decision=auth_res.authority.value,
+                comment=cleaned_comment,
+            )
+        )
+        create_notification(
+            db,
+            user_id=row.requested_by_user_id,
+            title=f"Approval {target_status.replace('_', ' ')}: {row.title}",
+            message=cleaned_comment or f"Management authority updated approval #{row.id} to {target_status}.",
+            notif_type="success" if target_status == "approved" else "warning",
+            event_key="info_requested" if target_status == "more_info_requested" else "approval_decided",
+            entity_type="approval",
+            entity_id=row.id,
+        )
+        db.commit()
+        db.refresh(row)
+        return _serialize_approval(db, row)
 
 
 @router.post("/approvals/{approval_id}/approve")
@@ -1596,7 +1878,7 @@ def approve_request(
     approval_id: int,
     data: ApprovalDecisionIn,
     db: Session = Depends(get_db),
-    user: User = Depends(require_canonical_roles("property_owner", "super_admin")),
+    user: User = Depends(require_canonical_roles("property_owner", "property_manager")),
 ):
     return _decide_approval(approval_id, "approved", "approved", False, data, db, user)
 
@@ -1606,7 +1888,7 @@ def reject_request(
     approval_id: int,
     data: ApprovalDecisionIn,
     db: Session = Depends(get_db),
-    user: User = Depends(require_canonical_roles("property_owner", "super_admin")),
+    user: User = Depends(require_canonical_roles("property_owner", "property_manager")),
 ):
     return _decide_approval(approval_id, "rejected", "rejected", True, data, db, user)
 
@@ -1616,7 +1898,7 @@ def request_approval_info(
     approval_id: int,
     data: ApprovalDecisionIn,
     db: Session = Depends(get_db),
-    user: User = Depends(require_canonical_roles("property_owner", "super_admin")),
+    user: User = Depends(require_canonical_roles("property_owner", "property_manager")),
 ):
     return _decide_approval(
         approval_id, "more_info_requested", "more_info_requested", True, data, db, user

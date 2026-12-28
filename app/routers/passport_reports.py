@@ -38,6 +38,13 @@ from app.owner_manager_models import (
     utc_now,
 )
 from app.routers.owner_portal import serialize_property_summary
+from app.services.notification_service import (
+    get_unread_notification_count,
+    get_user_notifications,
+    mark_all_notifications_read as svc_mark_all_notifications_read,
+    mark_notification_read as svc_mark_notification_read,
+    serialize_notification as _serialize_notification,
+)
 from app.schemas_portal import (
     InspectionRecordCreateIn,
     InspectionRecordUpdateIn,
@@ -461,18 +468,39 @@ def create_property_document(
 def list_notifications(
     unread_only: bool = False,
     notif_type: Optional[str] = Query(default=None, alias="type"),
+    category: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
     user: User = Depends(get_portal_user),
 ):
-    q = db.query(Notification).filter(Notification.user_id == user.id)
-    if unread_only:
-        q = q.filter(Notification.is_read.is_(False))
-    if notif_type:
-        q = q.filter(Notification.type == notif_type)
-    rows = q.order_by(Notification.created_at.desc(), Notification.id.desc()).all()
-    return paginate_items([_serialize_notification(n) for n in rows], page, page_size)
+    return get_user_notifications(
+        db,
+        user.id,
+        unread_only=unread_only,
+        notif_type=notif_type,
+        category=category,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/notifications/unread-count")
+def get_notifications_unread_count(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    return {"unread_count": get_unread_notification_count(db, user.id)}
+
+
+@router.post("/notifications/read-all")
+@router.patch("/notifications/read-all")
+def mark_all_notifications_read(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    count = svc_mark_all_notifications_read(db, user.id)
+    return {"ok": True, "marked_count": count}
 
 
 @router.patch("/notifications/{notification_id}/read")
@@ -481,32 +509,8 @@ def mark_notification_read(
     db: Session = Depends(get_db),
     user: User = Depends(get_portal_user),
 ):
-    notif = db.get(Notification, notification_id)
-    if not notif or notif.user_id != user.id:
-        raise HTTPException(404, "Notification not found")
-    notif.is_read = True
-    notif.read_at = utc_now()
-    db.commit()
-    db.refresh(notif)
+    notif = svc_mark_notification_read(db, notification_id, user.id)
     return _serialize_notification(notif)
-
-
-@router.post("/notifications/read-all")
-def mark_all_notifications_read(
-    db: Session = Depends(get_db),
-    user: User = Depends(get_portal_user),
-):
-    now = utc_now()
-    rows = (
-        db.query(Notification)
-        .filter(Notification.user_id == user.id, Notification.is_read.is_(False))
-        .all()
-    )
-    for row in rows:
-        row.is_read = True
-        row.read_at = now
-    db.commit()
-    return {"ok": True, "marked_count": len(rows)}
 
 
 @router.get("/notifications/preferences")

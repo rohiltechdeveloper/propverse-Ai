@@ -207,10 +207,11 @@ def test_recommend_with_existing_job_extra_without_ai_triage_preserves_fields(
     client, db_session, seeded_data
 ):
     """Test 4, 7: Booking with JobExtra payment/lifecycle keys but no ai_triage preserves those keys."""
-    _, manager_token = _create_staff_user(db_session, email="mgr1@example.com", role=Role.manager)
+    mgr, manager_token = _create_staff_user(db_session, email="mgr1@example.com", role=Role.manager)
+    seeded_data["prop_a"].manager_id = mgr.id
 
     booking = MaintenanceRequest(
-        property_id=None,
+        property_id=seeded_data["prop_a"].id,
         raised_by=seeded_data["tenant_a"].id,
         title="Tap dripping",
         priority="urgent",
@@ -497,7 +498,7 @@ def test_rbac_owner_staff_tenant_provider_and_404(client, db_session, seeded_dat
         == 403
     )
 
-    # Manager allowed on assigned prop_a and unlinked, denied on unmanaged prop_b
+    # Manager allowed on assigned prop_a, denied on unlinked (property_id=None) and unmanaged prop_b
     assert (
         client.post(
             f"/api/ai/recommend-technicians/{booking_prop_a.id}",
@@ -510,7 +511,7 @@ def test_rbac_owner_staff_tenant_provider_and_404(client, db_session, seeded_dat
             f"/api/ai/recommend-technicians/{booking_unlinked.id}",
             headers=_auth(mgr_token),
         ).status_code
-        == 200
+        == 403
     )
     assert (
         client.post(
@@ -528,6 +529,68 @@ def test_rbac_owner_staff_tenant_provider_and_404(client, db_session, seeded_dat
         ).status_code
         == 200
     )
+
+
+def test_unlinked_booking_idor_rejected_before_ai_recommendation(
+    client, db_session, seeded_data, monkeypatch
+):
+    """Manager & Owner receive 403 on property_id=None bookings before AI recommendation or JobExtra mutation."""
+    import app.services.ai_technician_service as tech_svc
+
+    mgr, mgr_token = _create_staff_user(db_session, email="mgr_idor@example.com", role=Role.manager)
+    seeded_data["prop_a"].manager_id = mgr.id
+
+    unlinked = MaintenanceRequest(
+        property_id=None,
+        raised_by=seeded_data["tenant_a"].id,
+        title="Unlinked leak",
+        service_type="plumber",
+        address="No property",
+        status="open",
+    )
+    linked = MaintenanceRequest(
+        property_id=seeded_data["prop_a"].id,
+        raised_by=seeded_data["tenant_a"].id,
+        title="Linked leak",
+        service_type="plumber",
+        status="open",
+    )
+    db_session.add_all([unlinked, linked])
+    db_session.flush()
+    db_session.add(JobExtra(booking_id=unlinked.id, data={"custom_marker": "untouched"}))
+    db_session.commit()
+
+    calls = {"count": 0}
+    real_match = tech_svc.match_technicians
+
+    def _tracked_match(*args, **kwargs):
+        calls["count"] += 1
+        return real_match(*args, **kwargs)
+
+    monkeypatch.setattr(tech_svc, "match_technicians", _tracked_match)
+
+    # Manager and Owner denied BEFORE AI matching runs
+    for tok in (mgr_token, seeded_data["tokens"]["owner_a"]):
+        resp = client.post(
+            f"/api/ai/recommend-technicians/{unlinked.id}",
+            headers=_auth(tok),
+            json={},
+        )
+        assert resp.status_code == 403
+    assert calls["count"] == 0
+
+    extra_after = db_session.get(JobExtra, unlinked.id)
+    assert extra_after is not None
+    assert extra_after.data == {"custom_marker": "untouched"}
+
+    # Legitimate linked booking succeeds and invokes match_technicians
+    ok_resp = client.post(
+        f"/api/ai/recommend-technicians/{linked.id}",
+        headers=_auth(mgr_token),
+        json={},
+    )
+    assert ok_resp.status_code == 200
+    assert calls["count"] == 1
 
 
 def test_triage_then_recommend_then_manual_assign_and_swagger_regression(

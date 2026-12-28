@@ -22,6 +22,11 @@ class PropertyStatus(str, enum.Enum):
     maintenance = "maintenance"
 
 
+class ManagementAuthority(str, enum.Enum):
+    owner = "owner"
+    manager = "manager"
+
+
 class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -48,6 +53,12 @@ class Property(Base):
         Enum(PropertyStatus), default=PropertyStatus.available)
     owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     manager_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    management_authority: Mapped[ManagementAuthority] = mapped_column(
+        Enum(ManagementAuthority),
+        nullable=False,
+        default=ManagementAuthority.owner,
+        server_default="owner",
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     units = relationship("Unit", back_populates="property", cascade="all, delete")
 

@@ -19,6 +19,7 @@ from app.owner_manager_deps import (
     get_or_create_portal_profile,
     get_portal_user,
     require_canonical_roles,
+    revoke_token_payload,
     serialize_portal_user,
     sync_role_table,
 )
@@ -184,16 +185,7 @@ def portal_logout(
     user: User = Depends(get_portal_user),
 ):
     payload = decode_portal_token(cred.credentials)
-    jti = payload.get("jti")
-    if jti and not db.get(RevokedToken, str(jti)):
-        exp_ts: Optional[int] = payload.get("exp")
-        expires_at = (
-            datetime.fromtimestamp(exp_ts, tz=timezone.utc).replace(tzinfo=None)
-            if isinstance(exp_ts, (int, float))
-            else None
-        )
-        db.add(RevokedToken(jti=str(jti), user_id=user.id, expires_at=expires_at))
-        db.commit()
+    revoke_token_payload(db, payload, user.id)
     return {"message": "Signed out"}
 
 

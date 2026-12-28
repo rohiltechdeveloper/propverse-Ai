@@ -125,6 +125,20 @@ class JobOfferOut(BaseModel):
     response_reason: Optional[str] = None
 
 
+class ManagementApprovalRecordOut(BaseModel):
+    """Immutable decision-time snapshot for management approvals (Type A or Type B)."""
+
+    booking_id: int
+    property_id: Optional[int] = None
+    approval_id: Optional[int] = None
+    approved_by_user_id: int
+    approved_by_role: Literal["owner", "manager"]
+    management_authority_at_decision: Literal["owner", "manager"]
+    decision: Literal["approved", "rejected"]
+    decided_at: str
+    comment: Optional[str] = None
+
+
 class WorkflowStateOut(BaseModel):
     """Complete persisted Tier 1 / Tier 2 / Tier 3 workflow snapshot for a booking."""
 
@@ -147,6 +161,17 @@ class WorkflowStateOut(BaseModel):
     owner_approval_status: Literal["not_required", "pending", "approved", "rejected"]
     owner_approved_at: Optional[str] = None
     owner_approval_note: Optional[str] = None
+    management_authority: Optional[Literal["owner", "manager"]] = None
+    authority_user_id: Optional[int] = None
+    authority_role: Optional[Literal["owner", "manager"]] = None
+    management_approval_required: bool = False
+    management_approval_status: Literal["not_required", "pending", "approved", "rejected"] = "not_required"
+    management_approved_by_user_id: Optional[int] = None
+    management_approved_by_role: Optional[Literal["owner", "manager"]] = None
+    management_authority_at_decision: Optional[Literal["owner", "manager"]] = None
+    management_approved_at: Optional[str] = None
+    management_approval_note: Optional[str] = None
+    approval_history: list[ManagementApprovalRecordOut] = Field(default_factory=list)
     recommendation_status: str
     recommended_technician_ids: list[int] = Field(default_factory=list)
     no_technician_available: bool = False

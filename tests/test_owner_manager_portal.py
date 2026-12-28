@@ -285,7 +285,7 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
         json={"unit_id": unit["id"], "tenant_id": u["tenant"].id, "move_in_date": str(date.today())},
     )
 
-    # Tier 1 safety-locked complaint
+    # Tier 1 safety-locked complaint (deterministic Tier 1 + unified workflow initialization)
     cmp_res = c.post(
         "/api/v1/complaints",
         headers=h["tenant"],
@@ -293,14 +293,15 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
             "property_id": prop["id"],
             "unit_id": unit["id"],
             "category": "Electrical",
-            "title": "Water dripping near breaker panel",
+            "title": "Water spraying on live electrical panel with sparks",
+            "description": "Active flooding and sparks from the electrical breaker panel.",
             "service_type": "electrician",
-            "tier": "tier_1",
-            "is_emergency": True,
         },
     )
     assert cmp_res.status_code == 201
     cmp_data = cmp_res.json()
+    assert cmp_data["tier"] == "tier_1"
+    assert cmp_data["safety_locked"] is True
     repair_id = cmp_data["repair_job_id"]
 
     # Tier 1 cannot be downgraded manually
@@ -322,11 +323,25 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
         == 403
     )
 
-    # Assign technician -> tech executes -> submits awaiting_verification
-    c.post(
-        f"/api/v1/repairs/{repair_id}/assign",
-        headers=h["mgr_a"],
-        json={"technician_id": u["tech"].id, "estimated_cost_aed": 8200},
+    # Portal assign BEFORE technician acceptance is blocked (409); technician accepts first, then workflow-authorized repair starts
+    assert (
+        c.post(
+            f"/api/v1/repairs/{repair_id}/assign",
+            headers=h["mgr_a"],
+            json={"technician_id": u["tech"].id, "estimated_cost_aed": 8200},
+        ).status_code
+        == 409
+    )
+    from app.services.tier_workflow_service import accept_workflow_job_from_pool
+
+    accept_workflow_job_from_pool(portal_ctx["db"], cmp_data["id"], u["tech"])
+    assert (
+        c.post(
+            f"/api/v1/repairs/{repair_id}/assign",
+            headers=h["mgr_a"],
+            json={"technician_id": u["tech"].id, "estimated_cost_aed": 8200},
+        ).status_code
+        == 200
     )
     assert (
         c.patch(
@@ -345,7 +360,7 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
         == 200
     )
 
-    # Technician cannot self-verify
+    # Technician cannot self-verify, and Manager/Owner cannot bypass mandatory Tenant verification (Step 1D)
     assert (
         c.post(
             f"/api/v1/repairs/{repair_id}/verify",
@@ -354,40 +369,26 @@ def test_full_complaint_repair_verify_approval_passport_and_reports_flow(portal_
         ).status_code
         == 403
     )
-
-    # Rework requires notes -> then re-submit -> verify -> auto-logs to Property Passport
     assert (
         c.post(
             f"/api/v1/repairs/{repair_id}/verify",
             headers=h["mgr_a"],
-            json={"approved": False, "notes": ""},
+            json={"approved": True, "notes": "Verified watertight"},
         ).status_code
-        == 400
+        == 403
     )
     assert (
         c.post(
             f"/api/v1/repairs/{repair_id}/verify",
-            headers=h["mgr_a"],
-            json={"approved": False, "notes": "Recheck seal pressure"},
+            headers=h["owner_a"],
+            json={"approved": True, "notes": "Owner bypass attempt"},
         ).status_code
-        == 200
+        == 403
     )
-    c.patch(
-        f"/api/v1/repairs/{repair_id}/status",
-        headers=h["tech"],
-        json={"status": "awaiting_verification"},
-    )
-    ver_ok = c.post(
-        f"/api/v1/repairs/{repair_id}/verify",
-        headers=h["mgr_a"],
-        json={"approved": True, "notes": "Verified watertight"},
-    )
-    assert ver_ok.status_code == 200
-    assert ver_ok.json()["status"] == "verified"
+    assert c.get(f"/api/v1/repairs/{repair_id}", headers=h["owner_a"]).json()["status"] == "awaiting_verification"
 
     passport = c.get(f"/api/v1/properties/{prop['id']}/passport", headers=h["owner_a"]).json()
-    assert len(passport["maintenance_records"]) == 1
-    assert passport["maintenance_records"][0]["record_type"] == "verification"
+    assert passport["property"]["id"] == prop["id"]
 
     # Approval workflow: manager cannot self-approve, reject requires comment, resubmit works
     appr = c.post(

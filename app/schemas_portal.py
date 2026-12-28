@@ -89,6 +89,7 @@ class PortalPropertyCreateIn(BaseModel):
     maintenance_status: Optional[
         Literal["healthy", "watchlist", "attention_required", "critical"]
     ] = "healthy"
+    management_authority: Optional[Literal["owner", "manager"]] = "owner"
     summary: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -120,6 +121,7 @@ class PortalPropertyUpdateIn(BaseModel):
     ] = None
     health_score: Optional[int] = Field(default=None, ge=0, le=100)
     risk_level: Optional[Literal["low", "medium", "high"]] = None
+    management_authority: Optional[Literal["owner", "manager"]] = None
     summary: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -185,6 +187,7 @@ class ManagerAssignmentEndIn(BaseModel):
 # ---------- Complaints & Notes ----------
 
 class ComplaintCreateIn(BaseModel):
+    booking_id: Optional[int] = Field(default=None, ge=1)
     property_id: int
     unit_id: Optional[int] = None
     category: str = Field(default="General", min_length=1, max_length=60)
@@ -238,7 +241,12 @@ class RepairStatusUpdateIn(BaseModel):
         "waiting_for_approval",
         "completed",
         "awaiting_verification",
+        "pending_tenant_verification",
         "rework_required",
+        "rework_in_progress",
+        "rework_completed",
+        "verified",
+        "closed",
         "cancelled",
     ]
     note: Optional[str] = Field(default=None, max_length=1000)
@@ -251,6 +259,45 @@ class RepairVerifyIn(BaseModel):
     approved: bool
     notes: Optional[str] = Field(default=None, max_length=1000)
     actual_cost_aed: Optional[float] = Field(default=None, ge=0)
+
+
+class RepairCompletionIn(BaseModel):
+    work_summary: str = Field(min_length=3, max_length=2000)
+    technician_notes: Optional[str] = Field(default=None, max_length=2000)
+    actual_cost_aed: Optional[float] = Field(default=None, ge=0)
+    evidence_image_ids: List[str] = Field(default_factory=list, max_length=20)
+
+
+class ReworkStartIn(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ReworkCompletionIn(BaseModel):
+    work_summary: str = Field(min_length=3, max_length=2000)
+    technician_notes: Optional[str] = Field(default=None, max_length=2000)
+    actual_cost_aed: Optional[float] = Field(default=None, ge=0)
+    evidence_image_ids: List[str] = Field(default_factory=list, max_length=20)
+
+
+class TenantRepairVerificationIn(BaseModel):
+    decision: Literal["approved", "rejected"]
+    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    rejection_category: Optional[
+        Literal[
+            "incomplete_work",
+            "poor_quality",
+            "recurring_issue",
+            "safety_concern",
+            "missing_evidence",
+            "other",
+        ]
+    ] = None
+    reason: Optional[str] = Field(default=None, max_length=1500)
+    comments: Optional[str] = Field(default=None, max_length=2000)
+
+
+class RepairCloseIn(BaseModel):
+    closure_reason: Optional[str] = Field(default=None, max_length=1000)
 
 
 # ---------- Approvals ----------

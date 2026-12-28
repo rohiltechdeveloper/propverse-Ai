@@ -2297,6 +2297,828 @@ def test_mysql_innodb_step1c_http_concurrent_uploads_inspect_and_cancellation_ra
         ai_visual_service.reset_visual_guards()
 
 
+# ---------------------------------------------------------------------------
+# Phase 2 Step 1.1: MySQL 8.0 Management Authority & Manager Assignment Concurrency
+# ---------------------------------------------------------------------------
+
+
+def _seed_mysql_authority_fixture(mysql_session_factory):
+    import uuid
+    from app.models import ManagementAuthority, Property, PropertyStatus, Role, User
+    from app.security import create_token, hash_password
+
+    suffix = uuid.uuid4().hex[:8]
+    with mysql_session_factory() as db:
+        owner = User(
+            name="MySQL Authority Owner",
+            email=f"mysql_auth_owner_{suffix}@example.com",
+            phone="5553001",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.owner,
+            is_active=True,
+        )
+        mgr1 = User(
+            name="MySQL Manager 1",
+            email=f"mysql_mgr1_{suffix}@example.com",
+            phone="5553002",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.manager,
+            is_active=True,
+        )
+        mgr2 = User(
+            name="MySQL Manager 2",
+            email=f"mysql_mgr2_{suffix}@example.com",
+            phone="5553003",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.manager,
+            is_active=True,
+        )
+        db.add_all([owner, mgr1, mgr2])
+        db.flush()
+
+        prop = Property(
+            owner_id=owner.id,
+            management_authority=ManagementAuthority.owner,
+            title=f"MySQL Authority Prop {suffix}",
+            property_type="apartment",
+            area="Downtown",
+            bedrooms=2,
+            rent_amount=3200.0,
+            status=PropertyStatus.available,
+        )
+        db.add(prop)
+        db.commit()
+        db.refresh(prop)
+        return {
+            "owner_id": owner.id,
+            "mgr1_id": mgr1.id,
+            "mgr2_id": mgr2.id,
+            "prop_id": prop.id,
+            "owner_token": create_token(owner.id, owner.role.value),
+            "mgr1_token": create_token(mgr1.id, mgr1.role.value),
+            "mgr2_token": create_token(mgr2.id, mgr2.role.value),
+        }
+
+
+def test_mysql_concurrent_manager_assignments_enforce_single_active_record(
+    mysql_session_factory, monkeypatch
+):
+    """Real MySQL InnoDB locks + uq_mgr_assign_one_active_per_property allow strictly one active manager across workers."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import ManagementAuthority, Property
+    from app.owner_manager_models import ManagerAssignment
+
+    # Disable process-local mutex to exercise real InnoDB SELECT ... FOR UPDATE serialization.
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    barrier = threading.Barrier(2)
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        def _assign(mgr_id: int):
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": mgr_id},
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            resps = list(pool.map(_assign, [seed["mgr1_id"], seed["mgr2_id"]]))
+        assert all(r.status_code == 201 for r in resps)
+
+        with mysql_session_factory() as verify_db:
+            active_rows = (
+                verify_db.query(ManagerAssignment)
+                .filter(
+                    ManagerAssignment.property_id == seed["prop_id"],
+                    ManagerAssignment.status == "active",
+                )
+                .all()
+            )
+            prop = verify_db.get(Property, seed["prop_id"])
+            assert len(active_rows) == 1
+            assert prop.manager_id == active_rows[0].manager_id
+            assert prop.management_authority == ManagementAuthority.owner
+    finally:
+        app.dependency_overrides.clear()
+
+
+
+def test_mysql_concurrent_assignment_and_removal_stay_consistent(
+    mysql_session_factory, monkeypatch
+):
+    """Concurrent assign and PUT manager_id=None serialize cleanly without orphaned active rows."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import ManagementAuthority, Property
+    from app.owner_manager_models import ManagerAssignment
+
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    barrier = threading.Barrier(2)
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with TestClient(app) as c:
+            assert (
+                c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr1_id"]},
+                ).status_code
+                == 201
+            )
+
+        def _reassign():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr2_id"]},
+                ).status_code
+
+        def _remove():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.put(
+                    f"/api/properties/{seed['prop_id']}",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": None},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_reassign)
+            f2 = pool.submit(_remove)
+            assert f1.result(timeout=10) == 201
+            assert f2.result(timeout=10) == 200
+
+        with mysql_session_factory() as verify_db:
+            active_rows = (
+                verify_db.query(ManagerAssignment)
+                .filter(
+                    ManagerAssignment.property_id == seed["prop_id"],
+                    ManagerAssignment.status == "active",
+                )
+                .all()
+            )
+            prop = verify_db.get(Property, seed["prop_id"])
+            assert len(active_rows) <= 1
+            if active_rows:
+                assert prop.manager_id == active_rows[0].manager_id
+            else:
+                assert prop.manager_id is None
+            assert prop.management_authority == ManagementAuthority.owner
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_mysql_concurrent_authority_change_and_manager_removal_never_orphan_authority(
+    mysql_session_factory, monkeypatch
+):
+    """Concurrent authority='manager' and /end removal never leave management_authority='manager' without active manager."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import ManagementAuthority, Property
+    from app.owner_manager_models import ManagerAssignment
+
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    barrier = threading.Barrier(2)
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with TestClient(app) as c:
+            created = c.post(
+                f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                json={"manager_id": seed["mgr1_id"]},
+            )
+            assert created.status_code == 201
+            assign_id = created.json()["id"]
+
+        def _grant_authority():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.patch(
+                    f"/api/v1/properties/{seed['prop_id']}",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"management_authority": "manager"},
+                ).status_code
+
+        def _end_manager():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/manager-assignments/{assign_id}/end",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"status": "ended", "end_reason": "MySQL concurrency removal"},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_grant_authority)
+            f2 = pool.submit(_end_manager)
+            s_auth, s_end = f1.result(timeout=10), f2.result(timeout=10)
+
+        assert s_end == 200
+        assert s_auth in (200, 400)
+
+        with mysql_session_factory() as verify_db:
+            active_count = (
+                verify_db.query(ManagerAssignment)
+                .filter(
+                    ManagerAssignment.property_id == seed["prop_id"],
+                    ManagerAssignment.status == "active",
+                )
+                .count()
+            )
+            prop = verify_db.get(Property, seed["prop_id"])
+            assert active_count == 0
+            assert prop.manager_id is None
+            assert prop.management_authority == ManagementAuthority.owner
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_mysql_concurrent_invitation_acceptance_and_reassignment_stay_consistent(
+    mysql_session_factory, monkeypatch
+):
+    """Concurrent manager invitation acceptance and owner reassignment maintain strictly one active manager."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import ManagementAuthority, Property, User
+    from app.owner_manager_models import ManagerAssignment
+
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    barrier = threading.Barrier(2)
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with mysql_session_factory() as db:
+            mgr1 = db.get(User, seed["mgr1_id"])
+            mgr1_email, mgr1_name = mgr1.email, mgr1.name
+
+        with TestClient(app) as c:
+            inv = c.post(
+                "/api/v1/owner/managers/invite",
+                headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                json={"name": mgr1_name, "email": mgr1_email, "property_ids": [seed["prop_id"]]},
+            )
+            assert inv.status_code == 201
+            invite_id = inv.json()["assignments"][0]["id"]
+
+        def _accept_invite():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.patch(
+                    f"/api/v1/manager-assignments/{invite_id}",
+                    headers={"Authorization": f"Bearer {seed['mgr1_token']}"},
+                    json={"status": "active"},
+                ).status_code
+
+        def _direct_assign_mgr2():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr2_id"]},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_accept_invite)
+            f2 = pool.submit(_direct_assign_mgr2)
+            assert f1.result(timeout=10) == 200
+            assert f2.result(timeout=10) == 201
+
+        with mysql_session_factory() as verify_db:
+            active_rows = (
+                verify_db.query(ManagerAssignment)
+                .filter(
+                    ManagerAssignment.property_id == seed["prop_id"],
+                    ManagerAssignment.status == "active",
+                )
+                .all()
+            )
+            prop = verify_db.get(Property, seed["prop_id"])
+            assert len(active_rows) == 1
+            assert prop.manager_id == active_rows[0].manager_id
+            assert prop.management_authority == ManagementAuthority.owner
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Step 2: MySQL 8.0 Unified Workflow & Authority Approval Concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_mysql_concurrent_duplicate_tier3_manager_approval_allows_strictly_one_decision(
+    mysql_session_factory, monkeypatch
+):
+    """Real MySQL InnoDB locks reject concurrent duplicate Tier 3 management approval decisions cleanly (200 vs 409)."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import Lease, MaintenanceRequest, PropertyStatus, Role, Unit, User
+    from app.owner_manager_models import ApprovalEvent, ManagerAssignment, RepairApproval
+    from app.pro_models import JobExtra, ProProfile
+    from app.security import create_token, hash_password
+    from tests.test_tier_workflow import _mock_agents
+    import uuid
+
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    monkeypatch.setattr(tier_workflow_service, "_booking_mutex", lambda _bid: nullcontext())
+
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    suffix = uuid.uuid4().hex[:8]
+    with mysql_session_factory() as db:
+        tenant = User(
+            name="MySQL Step2 Tenant",
+            email=f"mysql_s2_ten_{suffix}@example.com",
+            phone="5554001",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.tenant,
+            is_active=True,
+        )
+        tech = User(
+            name="MySQL Step2 Tech",
+            email=f"mysql_s2_tech_{suffix}@example.com",
+            phone="5554002",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.service_provider,
+            service_type="plumber",
+            is_active=True,
+        )
+        db.add_all([tenant, tech])
+        db.flush()
+        db.add(
+            ProProfile(
+                user_id=tech.id,
+                data={"complete": True, "available": True, "skills": ["plumbing"], "service_area": "Downtown"},
+            )
+        )
+        unit = Unit(property_id=seed["prop_id"], unit_number="S2-101", floor=1)
+        db.add(unit)
+        db.flush()
+        db.add(
+            Lease(
+                unit_id=unit.id,
+                tenant_id=tenant.id,
+                start_date=date.today() - timedelta(days=5),
+                end_date=date.today() + timedelta(days=300),
+                rent_amount=3200.0,
+                is_active=True,
+            )
+        )
+        db.commit()
+        ten_tok = create_token(tenant.id, tenant.role.value)
+        unit_id = unit.id
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        _mock_agents(
+            monkeypatch,
+            issue_type="structural",
+            severity="routine",
+            required_skill="plumber",
+            is_emergency=False,
+        )
+        with TestClient(app) as c:
+            assert (
+                c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr1_id"]},
+                ).status_code
+                == 201
+            )
+            assert (
+                c.patch(
+                    f"/api/v1/properties/{seed['prop_id']}",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"management_authority": "manager"},
+                ).status_code
+                == 200
+            )
+            triage = c.post(
+                "/api/ai/triage",
+                headers={"Authorization": f"Bearer {ten_tok}"},
+                json={"property_id": seed["prop_id"], "unit_id": unit_id, "complaint_text": "Cabinet hinge check."},
+            ).json()
+            bid = triage["booking_id"]
+            assert (
+                c.post(
+                    f"/api/ai/bookings/{bid}/tenant-approval",
+                    headers={"Authorization": f"Bearer {ten_tok}"},
+                    json={"decision": "approved"},
+                ).status_code
+                == 200
+            )
+
+        barrier = threading.Barrier(2)
+
+        def _approve_concurrent(idx: int):
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/ai/bookings/{bid}/owner-approval",
+                    headers={"Authorization": f"Bearer {seed['mgr1_token']}"},
+                    json={"decision": "approved", "note": f"Attempt {idx}"},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = list(pool.map(_approve_concurrent, [1, 2]))
+
+        assert sorted(codes) == [200, 409]
+        with mysql_session_factory() as verify_db:
+            extra = verify_db.get(JobExtra, bid)
+            assert len(extra.data["workflow"]["approval_history"]) == 1
+            appr = verify_db.query(RepairApproval).filter(RepairApproval.booking_id == bid).one()
+            assert appr.decided_by_role == "manager"
+            assert (
+                verify_db.query(ApprovalEvent)
+                .filter(ApprovalEvent.approval_id == appr.id, ApprovalEvent.event_type == "approved")
+                .count()
+                == 1
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_mysql_concurrent_tier3_manager_approval_vs_reassignment_preserves_authority_invariant(
+    mysql_session_factory, monkeypatch
+):
+    """Concurrent Type B Manager approval vs Manager reassignment never leaves inconsistent decision authority."""
+    from contextlib import nullcontext
+    from fastapi.testclient import TestClient
+    from app import owner_manager_deps
+    from app.database import get_db
+    from app.main import app
+    from app.models import Lease, ManagementAuthority, Property, Role, Unit, User
+    from app.owner_manager_models import RepairApproval
+    from app.pro_models import JobExtra, ProProfile
+    from app.security import create_token, hash_password
+    from tests.test_tier_workflow import _mock_agents
+    import uuid
+
+    monkeypatch.setattr(owner_manager_deps, "property_mutex", lambda _pid: nullcontext())
+    monkeypatch.setattr(tier_workflow_service, "_booking_mutex", lambda _bid: nullcontext())
+
+    seed = _seed_mysql_authority_fixture(mysql_session_factory)
+    suffix = uuid.uuid4().hex[:8]
+    with mysql_session_factory() as db:
+        tenant = User(
+            name="MySQL Race Tenant",
+            email=f"mysql_race_ten_{suffix}@example.com",
+            phone="5555001",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.tenant,
+            is_active=True,
+        )
+        tech = User(
+            name="MySQL Race Tech",
+            email=f"mysql_race_tech_{suffix}@example.com",
+            phone="5555002",
+            password_hash=hash_password("StrongPass123!"),
+            role=Role.service_provider,
+            service_type="plumber",
+            is_active=True,
+        )
+        db.add_all([tenant, tech])
+        db.flush()
+        db.add(
+            ProProfile(
+                user_id=tech.id,
+                data={"complete": True, "available": True, "skills": ["plumbing"], "service_area": "Downtown"},
+            )
+        )
+        unit = Unit(property_id=seed["prop_id"], unit_number="S2-202", floor=2)
+        db.add(unit)
+        db.flush()
+        db.add(
+            Lease(
+                unit_id=unit.id,
+                tenant_id=tenant.id,
+                start_date=date.today() - timedelta(days=5),
+                end_date=date.today() + timedelta(days=300),
+                rent_amount=3200.0,
+                is_active=True,
+            )
+        )
+        db.commit()
+        ten_tok = create_token(tenant.id, tenant.role.value)
+        unit_id = unit.id
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        _mock_agents(
+            monkeypatch,
+            issue_type="structural",
+            severity="routine",
+            required_skill="plumber",
+            is_emergency=False,
+        )
+        with TestClient(app) as c:
+            assert (
+                c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr1_id"]},
+                ).status_code
+                == 201
+            )
+            assert (
+                c.patch(
+                    f"/api/v1/properties/{seed['prop_id']}",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"management_authority": "manager"},
+                ).status_code
+                == 200
+            )
+            triage = c.post(
+                "/api/ai/triage",
+                headers={"Authorization": f"Bearer {ten_tok}"},
+                json={"property_id": seed["prop_id"], "unit_id": unit_id, "complaint_text": "Loose mirror bracket."},
+            ).json()
+            bid = triage["booking_id"]
+            assert (
+                c.post(
+                    f"/api/ai/bookings/{bid}/tenant-approval",
+                    headers={"Authorization": f"Bearer {ten_tok}"},
+                    json={"decision": "approved"},
+                ).status_code
+                == 200
+            )
+
+        barrier = threading.Barrier(2)
+
+        def _mgr1_approve():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/ai/bookings/{bid}/owner-approval",
+                    headers={"Authorization": f"Bearer {seed['mgr1_token']}"},
+                    json={"decision": "approved"},
+                ).status_code
+
+        def _owner_reassign():
+            barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/properties/{seed['prop_id']}/manager-assignments",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"manager_id": seed["mgr2_id"], "reason": "Race reassignment"},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_app = pool.submit(_mgr1_approve)
+            f_reas = pool.submit(_owner_reassign)
+            s_app, s_reas = f_app.result(timeout=10), f_reas.result(timeout=10)
+
+        assert s_reas == 201
+        assert s_app in (200, 403)
+
+        with mysql_session_factory() as verify_db:
+            prop = verify_db.get(Property, seed["prop_id"])
+            assert prop.manager_id == seed["mgr2_id"]
+            assert prop.management_authority == ManagementAuthority.owner
+            appr = verify_db.query(RepairApproval).filter(RepairApproval.booking_id == bid).one()
+            if s_app == 200:
+                assert appr.decided_by_user_id == seed["mgr1_id"]
+                assert appr.decided_by_role == "manager"
+                assert appr.management_authority_at_decision == "manager"
+            else:
+                assert appr.status == "pending"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_mysql_step4_concurrent_verification_and_idempotent_closure(
+    mysql_session_factory, tmp_path, monkeypatch
+):
+    """InnoDB row locks + unique verification constraint allow exactly one decision and one passport record."""
+    from unittest.mock import patch
+    from app.owner_manager_models import MaintenanceRecord, RepairJob, TenantRepairVerification
+
+    seed = _seed_owner_manager_mysql_fixture(mysql_session_factory)
+    monkeypatch.setenv("PROPVERSE_UPLOADS_DIR", str(tmp_path))
+
+    def _override_get_db():
+        db = mysql_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with mysql_session_factory() as db:
+            ten = User(
+                name="Tenant V MySQL",
+                email="ten_ver_mysql@example.com",
+                password_hash=hash_password("pass1234"),
+                role=Role.tenant,
+            )
+            tech = User(
+                name="Tech V MySQL",
+                email="tech_ver_mysql@example.com",
+                password_hash=hash_password("pass1234"),
+                role=Role.service_provider,
+            )
+            db.add_all([ten, tech])
+            db.flush()
+            db.add(ProProfile(user_id=tech.id, data={"complete": True, "available": True, "skills": ["plumber"]}))
+            unit = db.query(Unit).filter(Unit.property_id == seed["prop_id"]).first()
+            from datetime import date, timedelta
+            db.add(
+                Lease(
+                    unit_id=unit.id,
+                    tenant_id=ten.id,
+                    start_date=date.today() - timedelta(days=5),
+                    end_date=date.today() + timedelta(days=300),
+                    rent_amount=3000,
+                    is_active=True,
+                )
+            )
+            db.commit()
+            ten_tok = create_token(ten.id, Role.tenant.value)
+            tech_tok = create_token(tech.id, Role.service_provider.value)
+
+        with TestClient(app) as c, patch(
+            "app.routers.ai.run_complaint_triage",
+            side_effect=lambda *a, **kw: ComplaintTriageResult(
+                processing_status="completed",
+                analysis=ComplaintAnalysis(
+                    issue_type="plumbing",
+                    severity="urgent",
+                    summary="Sink drain leak",
+                    location_in_property="Kitchen",
+                    likely_cause="Trap seal",
+                    recommended_action="Replace trap",
+                    safety_risk=False,
+                    safety_note=None,
+                    recommended_skills=["plumber"],
+                ),
+                assessment=EmergencyAssessment(
+                    is_emergency=False,
+                    severity="urgent",
+                    tier="Tier 2 - Urgent",
+                    reason="Urgent plumbing leak",
+                    immediate_actions=[],
+                    safety_warnings=[],
+                    dispatch_sla_hours=24,
+                    owner_manager_notification_required=True,
+                    escalation_required=False,
+                    emergency_services_needed=False,
+                ),
+                emergency_tier="Tier 2 - Urgent",
+                fallback_used=False,
+            ),
+        ):
+            triage = c.post(
+                "/api/ai/triage",
+                headers={"Authorization": f"Bearer {ten_tok}"},
+                json={"property_id": seed["prop_id"], "complaint_text": "Sink drain leaking steadily"},
+            ).json()
+            bid = triage["booking_id"]
+            assert c.post(
+                f"/api/ai/bookings/{bid}/tenant-approval",
+                headers={"Authorization": f"Bearer {ten_tok}"},
+                json={"decision": "approved"},
+            ).status_code == 200
+            assert c.post(
+                f"/api/ai/bookings/{bid}/offer/respond",
+                headers={"Authorization": f"Bearer {tech_tok}"},
+                json={"decision": "accept"},
+            ).status_code == 200
+
+            with mysql_session_factory() as db_q:
+                rid = db_q.query(RepairJob).filter(RepairJob.booking_id == bid).one().id
+
+            assert c.patch(
+                f"/api/v1/repairs/{rid}/status",
+                headers={"Authorization": f"Bearer {tech_tok}"},
+                json={"status": "in_progress"},
+            ).status_code == 200
+
+            img_buf = io.BytesIO()
+            Image.new("RGB", (32, 32), color=(40, 180, 90)).save(img_buf, format="PNG")
+            img_id = c.post(
+                f"/api/ai/bookings/{bid}/repair-images?role=after&filename=after.png",
+                headers={"Authorization": f"Bearer {tech_tok}", "Content-Type": "image/png"},
+                content=img_buf.getvalue(),
+            ).json()["image_id"]
+
+            assert c.post(
+                f"/api/v1/repairs/{rid}/completion",
+                headers={"Authorization": f"Bearer {tech_tok}"},
+                json={"work_summary": "Replaced trap", "evidence_image_ids": [img_id]},
+            ).status_code == 200
+
+        barrier = threading.Barrier(2)
+
+        def _verify(decision: str) -> int:
+            barrier.wait(timeout=10)
+            payload = {"decision": decision}
+            if decision == "rejected":
+                payload["reason"] = "Race reject"
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/repairs/{rid}/tenant-verification",
+                    headers={"Authorization": f"Bearer {ten_tok}"},
+                    json=payload,
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_verify, "approved")
+            f2 = pool.submit(_verify, "approved")
+            codes = sorted([f1.result(timeout=10), f2.result(timeout=10)])
+        assert codes == [200, 409]
+
+        close_barrier = threading.Barrier(2)
+
+        def _close() -> int:
+            close_barrier.wait(timeout=10)
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/v1/repairs/{rid}/close",
+                    headers={"Authorization": f"Bearer {seed['owner_token']}"},
+                    json={"closure_reason": "Concurrent close"},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            c1 = pool.submit(_close)
+            c2 = pool.submit(_close)
+            assert [c1.result(timeout=10), c2.result(timeout=10)] == [200, 200]
+
+        with mysql_session_factory() as verify_db:
+            assert verify_db.query(TenantRepairVerification).filter(TenantRepairVerification.repair_job_id == rid).count() == 1
+            assert verify_db.query(MaintenanceRecord).filter(MaintenanceRecord.repair_job_id == rid, MaintenanceRecord.record_type == "verification").count() == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
 
 
 

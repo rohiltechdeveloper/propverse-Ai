@@ -5,7 +5,7 @@ import copy
 import logging
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.database import get_db
 from app.deps import get_current_user
 from app.models import Lease, MaintenanceRequest, Property, Role, Unit, User
+from app.owner_manager_deps import is_manager_actively_assigned
 from app.pro_models import JobExtra
 from app.schemas_ai import (
     ComplaintAnalysisOut,
@@ -71,9 +72,13 @@ from app.services.tier_workflow_service import (
     _booking_mutex,
     _get_or_create_locked_job_extra_row,
     _lock_booking_row,
+    build_triage_storage_payload,
+    execute_unified_triage_and_workflow,
     expire_active_offer,
+    find_booking_by_idempotency_key,
     get_workflow_state_for_user,
     initialize_tier_workflow_for_booking,
+    record_management_approval,
     record_owner_approval,
     record_tenant_approval,
     respond_to_job_offer,
@@ -146,7 +151,7 @@ def _resolve_and_authorize_target(
                 status_code=403,
                 detail="You do not own this property",
             )
-        elif user.role == Role.manager and prop.manager_id != user.id:
+        elif user.role == Role.manager and not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(
                 status_code=403,
                 detail="You do not manage this property",
@@ -191,42 +196,11 @@ def _build_triage_storage_payload(
     property_id: Optional[int],
 ) -> dict:
     """Serialize AI triage result for persistence inside JobExtra.data['ai_triage']."""
-    requires_human_review, ai_validation_status = _compute_validation_flags(
-        triage.processing_status,
-        triage.contradiction_detected,
-        triage.uncertainty_detected,
+    return build_triage_storage_payload(
+        triage,
+        unit_id=unit_id,
+        property_id=property_id,
     )
-    return {
-        "processing_status": triage.processing_status,
-        "property_id": property_id,
-        "unit_id": unit_id,
-        "complaint_analysis": (
-            triage.complaint_analysis.model_dump()
-            if triage.complaint_analysis is not None
-            else None
-        ),
-        "emergency_assessment": (
-            triage.emergency_assessment.model_dump()
-            if triage.emergency_assessment is not None
-            else None
-        ),
-        "tier": triage.tier,
-        "is_emergency": triage.is_emergency,
-        "maintenance_urgency": triage.maintenance_urgency,
-        "recommended_response_window": triage.recommended_response_window,
-        "emergency_escalation_required": triage.emergency_escalation_required,
-        "owner_manager_notification_required": triage.owner_manager_notification_required,
-        "technician_response_required": triage.technician_response_required,
-        "immediate_safety_guidance": triage.immediate_safety_guidance,
-        "recommended_next_step": triage.recommended_next_step,
-        "safety_floor_applied": triage.safety_floor_applied,
-        "contradiction_detected": triage.contradiction_detected,
-        "uncertainty_detected": triage.uncertainty_detected,
-        "requires_human_review": requires_human_review,
-        "ai_validation_status": ai_validation_status,
-        "error": triage.error,
-        "triaged_at": datetime.now(timezone.utc).isoformat(),
-    }
 
 
 def _to_response_model(
@@ -369,7 +343,7 @@ def _authorize_booking_triage_retry(db: Session, user: User, booking: Maintenanc
         prop = db.get(Property, booking.property_id)
         if user.role == Role.owner and prop is not None and prop.owner_id == user.id:
             return
-        if user.role == Role.manager and prop is not None and prop.manager_id == user.id:
+        if user.role == Role.manager and prop is not None and is_manager_actively_assigned(db, user.id, prop.id):
             return
     raise HTTPException(status_code=403, detail="Permission denied for this booking")
 
@@ -382,107 +356,44 @@ def _execute_triage_and_workflow(
     resolved_property_id: Optional[int],
     resolved_unit_id: Optional[int],
     is_retry: bool,
+    idempotency_key: Optional[str] = None,
 ) -> ComplaintTriageOut | JSONResponse:
-    booking_id = booking.id
-    # Clear any read-only pre-check snapshot before calling external LLM so InnoDB REPEATABLE READ
-    # never masks commits from concurrent workers once FOR UPDATE locks are acquired.
-    if not db.new and not db.dirty and not db.deleted:
-        db.rollback()
-
-    # Execute AI agent outside DB locks so external LLM latency never holds row locks.
-    triage = run_complaint_triage(complaint_text)
-
-    with _booking_mutex(booking_id):
-        locked_booking = _lock_booking_row(db, booking_id) or booking
-        if is_retry and locked_booking.status in ("completed", "cancelled"):
-            raise HTTPException(status_code=409, detail=f"Booking is already {locked_booking.status}")
-
-        extra_row = _get_or_create_locked_job_extra_row(db, locked_booking.id, create_if_missing=True)
-        assert extra_row is not None
-        merged_data = copy.deepcopy(extra_row.data) if isinstance(extra_row.data, dict) else {}
-        existing_wf = (
-            merged_data.get("workflow") if isinstance(merged_data.get("workflow"), dict) else None
+    locked_booking, extra_row, triage, workflow_out, already_completed = (
+        execute_unified_triage_and_workflow(
+            db,
+            booking_id=booking.id,
+            complaint_text=complaint_text,
+            resolved_property_id=resolved_property_id,
+            resolved_unit_id=resolved_unit_id,
+            is_retry=is_retry,
+            idempotency_key=idempotency_key,
+            triage_runner=run_complaint_triage,
+            workflow_initializer=initialize_tier_workflow_for_booking,
         )
-        already_completed = (
-            isinstance(existing_wf, dict)
-            and existing_wf.get("initialized") is True
-            and existing_wf.get("processing_status") == "completed"
-        )
-
-        if not already_completed:
-            if triage.complaint_analysis is not None:
-                locked_booking.service_type = map_ai_to_backend_service_type(triage.complaint_analysis)
-            if (
-                triage.tier is not None
-                or triage.emergency_assessment is not None
-                or triage.complaint_analysis is not None
-            ):
-                locked_booking.priority = map_ai_severity_to_priority(
-                    triage.emergency_assessment,
-                    triage.complaint_analysis,
-                    tier=triage.tier,
-                    maintenance_urgency=triage.maintenance_urgency,
-                )
-            ai_payload = _build_triage_storage_payload(
-                triage,
-                unit_id=resolved_unit_id,
-                property_id=resolved_property_id,
-            )
-            merged_data["ai_triage"] = ai_payload
-            extra_row.data = merged_data
-            flag_modified(extra_row, "data")
-
-        prop_obj = (
-            db.get(Property, resolved_property_id) if resolved_property_id is not None else None
-        )
-        workflow_out = initialize_tier_workflow_for_booking(
+    )
+    workflow_out = _to_workflow_refreshed(locked_booking, extra_row, workflow_out)
+    if already_completed and isinstance(extra_row.data, dict) and isinstance(extra_row.data.get("ai_triage"), dict):
+        return _response_from_existing_extra(
             db,
             locked_booking,
             extra_row,
-            property_obj=prop_obj,
-            triage=triage,
-            is_retry=is_retry,
+            workflow_override=workflow_out,
         )
-
-        try:
-            db.commit()
-            db.refresh(locked_booking)
-            db.refresh(extra_row)
-        except SQLAlchemyError as exc:
-            db.rollback()
-            logger.error(
-                "Failed to persist AI triage results for booking %s: %s",
-                locked_booking.id,
-                type(exc).__name__,
-            )
-            raise HTTPException(
-                status_code=500,
-                detail="Original complaint saved, but failed to persist AI triage results",
-            )
-
-        workflow_out = _to_workflow_refreshed(locked_booking, extra_row, workflow_out)
-        if already_completed and isinstance(extra_row.data, dict) and isinstance(extra_row.data.get("ai_triage"), dict):
-            return _response_from_existing_extra(
-                db,
-                locked_booking,
-                extra_row,
-                workflow_override=workflow_out,
-            )
-        response_model = _to_response_model(
-            locked_booking,
-            triage,
-            unit_id=resolved_unit_id,
-            workflow=workflow_out,
-        )
-        is_tier1_degraded_success = (
-            triage.processing_status == "degraded_tier1"
-            and workflow_out.tier == "Tier 1 - Critical"
-            and workflow_out.emergency_escalation_active is True
-            and workflow_out.processing_status == "degraded_tier1"
-        )
-        if triage.processing_status == "completed" or is_tier1_degraded_success:
-            return response_model
-        return JSONResponse(status_code=502, content=response_model.model_dump())
+    response_model = _to_response_model(
+        locked_booking,
+        triage,
+        unit_id=resolved_unit_id,
+        workflow=workflow_out,
+    )
+    is_tier1_degraded_success = (
+        triage.processing_status == "degraded_tier1"
+        and workflow_out.tier == "Tier 1 - Critical"
+        and workflow_out.emergency_escalation_active is True
+        and workflow_out.processing_status == "degraded_tier1"
+    )
+    if triage.processing_status == "completed" or is_tier1_degraded_success:
+        return response_model
+    return JSONResponse(status_code=502, content=response_model.model_dump())
 
 
 def _to_workflow_refreshed(
@@ -514,6 +425,7 @@ def triage_complaint(
     data: ComplaintTriageIn,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     """Persist a maintenance complaint and execute AI triage + recommendation + tier workflow."""
     if user.role == Role.service_provider:
@@ -521,6 +433,16 @@ def triage_complaint(
             status_code=403,
             detail="Providers cannot create maintenance triage requests",
         )
+
+    clean_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+    if data.booking_id is None and clean_idem_key:
+        idem_booking = find_booking_by_idempotency_key(
+            db, user_id=user.id, idempotency_key=clean_idem_key
+        )
+        if idem_booking is not None:
+            existing_extra = db.get(JobExtra, idem_booking.id)
+            if existing_extra is not None and isinstance(existing_extra.data, dict):
+                return _response_from_existing_extra(db, idem_booking, existing_extra, user)
 
     if data.booking_id is not None:
         existing_booking = db.get(MaintenanceRequest, data.booking_id)
@@ -591,6 +513,7 @@ def triage_complaint(
         resolved_property_id=resolved_property_id,
         resolved_unit_id=resolved_unit_id,
         is_retry=False,
+        idempotency_key=clean_idem_key,
     )
 
 
@@ -669,7 +592,7 @@ def _authorize_recommendation_access(
         if not prop or prop.owner_id != user.id:
             raise HTTPException(status_code=403, detail="You do not own this property")
     elif user.role == Role.manager:
-        if not prop or prop.manager_id != user.id:
+        if not prop or not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(status_code=403, detail="You do not manage this property")
     elif user.role not in STAFF_ANY_PROPERTY:
         raise HTTPException(status_code=403, detail="Permission denied")
@@ -805,8 +728,8 @@ def submit_owner_approval(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Record explicit property owner approval or rejection (required for Tier 3 after offer creation)."""
-    return record_owner_approval(db, booking_id, user, decision=data.decision, note=data.note)
+    """Record authority-aware management approval/rejection (Owner for Type A; active Manager for Type B)."""
+    return record_management_approval(db, booking_id, user, decision=data.decision, note=data.note)
 
 
 @router.post("/bookings/{booking_id}/offer/respond", response_model=WorkflowStateOut)
@@ -854,7 +777,7 @@ def _authorize_property_predictive_access(
         if prop.owner_id != user.id:
             raise HTTPException(status_code=403, detail="You do not own this property")
     elif user.role == Role.manager:
-        if prop.manager_id != user.id:
+        if not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(status_code=403, detail="You do not manage this property")
     elif user.role not in STAFF_ANY_PROPERTY:
         raise HTTPException(status_code=403, detail="Permission denied")
@@ -972,7 +895,7 @@ def _authorize_visual_booking_access(
             )
         if user.role == Role.owner and prop.owner_id != user.id:
             raise HTTPException(status_code=403, detail="You do not own this property")
-        if user.role == Role.manager and prop.manager_id != user.id:
+        if user.role == Role.manager and not is_manager_actively_assigned(db, user.id, prop.id):
             raise HTTPException(status_code=403, detail="You do not manage this property")
         return
 

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import uuid
 import bcrypt
 import jwt
 from app.config import settings
@@ -14,5 +15,13 @@ def verify_password(p: str, hashed: str) -> bool:
 
 def create_token(user_id: int, role: str) -> str:
     exp = datetime.now(timezone.utc) + timedelta(minutes=settings.TOKEN_EXPIRE_MINUTES)
-    return jwt.encode({"sub": str(user_id), "role": role, "exp": exp},
-                      settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "role": role,
+            "jti": uuid.uuid4().hex,
+            "exp": exp,
+        },
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )

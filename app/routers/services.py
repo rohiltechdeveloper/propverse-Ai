@@ -3,7 +3,7 @@ import copy
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -19,9 +19,15 @@ from app.constants import (
 from app.database import get_db
 from app.deps import get_current_user
 from app.models import MaintenanceRequest, Role, User
+from app.owner_manager_models import RepairJob
 from app.pro_models import JobExtra, ProProfile
 from app.schemas import RatingIn, RegisterIn
 from app.security import hash_password
+from app.services.notification_service import (
+    dispatch_workflow_notification_events_after_commit,
+    enqueue_workflow_outbox_event,
+)
+from app.services.repair_verification_service import submit_repair_completion
 from app.services.tier_workflow_service import (
     _booking_mutex,
     _get_or_create_locked_pro_profile,
@@ -30,6 +36,8 @@ from app.services.tier_workflow_service import (
     assert_repair_start_authorized,
     cancel_workflow_booking,
     claim_open_job_locked,
+    execute_unified_triage_and_workflow,
+    find_booking_by_idempotency_key,
     has_active_workflow,
     is_open_booking_visible_in_pool,
     merge_job_extra_locked,
@@ -180,10 +188,21 @@ def booking(mid: int, db: Session = Depends(get_db), user: User = Depends(get_cu
 
 
 @router.post("/bookings")
-def create(data: BookingIn, db: Session = Depends(get_db),
-           user: User = Depends(get_current_user)):
+def create(
+    data: BookingIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
     if user.role == Role.service_provider:
         raise HTTPException(403, "Providers cannot create bookings")
+    clean_idem_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+    if clean_idem_key:
+        existing = find_booking_by_idempotency_key(
+            db, user_id=user.id, idempotency_key=clean_idem_key
+        )
+        if existing is not None:
+            return out(existing, db)
     mapped_service = normalize_skill_to_db(data.service_type)
     if mapped_service != "general" and mapped_service not in SERVICE_TYPES:
         raise HTTPException(400, "Invalid service type")
@@ -207,6 +226,16 @@ def create(data: BookingIn, db: Session = Depends(get_db),
     db.add(m)
     db.commit()
     db.refresh(m)
+    complaint_text = f"{m.title}\n{desc}".strip() if desc else m.title
+    m, _, _, _, _ = execute_unified_triage_and_workflow(
+        db,
+        booking_id=m.id,
+        complaint_text=complaint_text,
+        resolved_property_id=m.property_id,
+        resolved_unit_id=None,
+        is_retry=False,
+        idempotency_key=clean_idem_key,
+    )
     return out(m, db)
 
 
@@ -426,6 +455,7 @@ def act(mid: int, action: str, data: ActionIn, db: Session = Depends(get_db),
         if m.assigned_to != user.id:
             raise HTTPException(403, "Not your job")
         now = datetime.now().isoformat()
+        svc_outbox_ids: list[int] = []
         if action == "release" and m.status == "assigned":
             release_workflow_booking(db, mid, user, commit=True)
             m = db.get(MaintenanceRequest, mid)
@@ -437,11 +467,56 @@ def act(mid: int, action: str, data: ActionIn, db: Session = Depends(get_db),
         elif action == "start" and m.status == "assigned":
             assert_repair_start_authorized(db, m)
             m.status = "in_progress"
+            row_ob = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"repair.status_changed:{m.id}:in_progress",
+                event_key="repair.status_changed",
+                category="repair",
+                property_id=m.property_id,
+                booking_id=m.id,
+                actor_user_id=user.id,
+                payload={"repair_status": "in_progress", "technician_id": user.id},
+            )
+            if row_ob is not None:
+                svc_outbox_ids.append(row_ob.id)
         elif action == "complete" and m.status == "in_progress" and data.price is not None:
+            repair_job = db.query(RepairJob).filter(RepairJob.booking_id == m.id).first()
+            if repair_job is not None:
+                set_extra(db, mid, price=data.price, payment_status="unpaid")
+                db.commit()
+                submit_repair_completion(
+                    db,
+                    repair_id=repair_job.id,
+                    technician=user,
+                    work_summary=f"Technician submitted repair completion for booking #{mid}",
+                    actual_cost_aed=float(data.price),
+                    require_after_evidence=True,
+                    is_rework=repair_job.status == "rework_in_progress",
+                )
+                return out(db.get(MaintenanceRequest, mid), db, private=True)
+            if has_active_workflow(db, mid):
+                raise HTTPException(
+                    409,
+                    "Workflow-governed bookings require mandatory completion submission and tenant verification before closing",
+                )
             m.status = "completed"
             set_extra(db, mid, price=data.price, completed_at=now, payment_status="unpaid")
+            row_ob = enqueue_workflow_outbox_event(
+                db,
+                event_identifier=f"repair.completion_submitted:{m.id}:completed",
+                event_key="repair.completion_submitted",
+                category="verification",
+                property_id=m.property_id,
+                booking_id=m.id,
+                actor_user_id=user.id,
+                payload={"repair_status": "completed", "technician_id": user.id},
+            )
+            if row_ob is not None:
+                svc_outbox_ids.append(row_ob.id)
         else:
             raise HTTPException(400, f"Cannot {action} this job now")
         db.commit()
+        if svc_outbox_ids:
+            dispatch_workflow_notification_events_after_commit(db, event_ids=svc_outbox_ids)
         db.expire_all()
         return out(db.get(MaintenanceRequest, mid), db, private=True)

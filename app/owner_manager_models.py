@@ -9,18 +9,21 @@ are introduced in these portal tables.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import (
     Boolean,
+    Computed,
     Date,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -144,6 +147,7 @@ class ManagerAssignment(Base):
         Index("ix_mgr_assign_prop_status", "property_id", "status"),
         Index("ix_mgr_assign_mgr_status", "manager_id", "status"),
         Index("ix_mgr_assign_owner_status", "owner_id", "status"),
+        Index("uq_mgr_assign_one_active_per_property", "active_property_lock", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -154,6 +158,13 @@ class ManagerAssignment(Base):
     manager_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
     # invited | active | declined | ended | removed
     status: Mapped[str] = mapped_column(String(20), default="active", index=True)
+    # Enforces at most one 'active' ManagerAssignment row per property at the DB level
+    # while permitting unlimited NULL rows for 'ended', 'removed', 'declined', and 'invited'.
+    active_property_lock: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        Computed("CASE WHEN status = 'active' THEN property_id ELSE NULL END", persisted=True),
+        nullable=True,
+    )
     assigned_by_user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True
     )
@@ -243,6 +254,13 @@ class RepairJob(Base):
     verified_by_user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True
     )
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    closed_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True
+    )
+    closure_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_submission_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    last_verification_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     rework_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
@@ -264,6 +282,85 @@ class RepairStatusEvent(Base):
     )
     actor_role: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class RepairCompletionSubmission(Base):
+    """Immutable technician completion or rework submission awaiting tenant verification."""
+
+    __tablename__ = "repair_completion_submissions"
+    __table_args__ = (
+        UniqueConstraint("repair_job_id", "round_number", name="uq_rcs_job_round"),
+        Index("ix_rcs_job_status", "repair_job_id", "status"),
+        Index("uq_rcs_one_pending_per_job", "active_pending_lock", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repair_job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="CASCADE"), index=True
+    )
+    booking_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="CASCADE"), index=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    technician_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), index=True
+    )
+    submission_type: Mapped[str] = mapped_column(String(20), default="initial")  # initial|rework
+    round_number: Mapped[int] = mapped_column(Integer, default=1)
+    work_summary: Mapped[str] = mapped_column(Text)
+    technician_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    actual_cost_aed: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    evidence_image_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    visual_evidence_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    # pending_verification | approved | rejected | superseded
+    status: Mapped[str] = mapped_column(String(32), default="pending_verification", index=True)
+    active_pending_lock: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        Computed(
+            "CASE WHEN status = 'pending_verification' THEN repair_job_id ELSE NULL END",
+            persisted=True,
+        ),
+        nullable=True,
+    )
+    submitted_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class TenantRepairVerification(Base):
+    """Immutable tenant verification decision (approved/rejected) tied 1:1 to a submission."""
+
+    __tablename__ = "tenant_repair_verifications"
+    __table_args__ = (
+        UniqueConstraint("submission_id", name="uq_trv_one_verification_per_submission"),
+        Index("ix_trv_job_created", "repair_job_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    repair_job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_jobs.id", ondelete="CASCADE"), index=True
+    )
+    submission_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repair_completion_submissions.id", ondelete="CASCADE"), index=True
+    )
+    booking_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="CASCADE"), index=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), index=True
+    )
+    decision: Mapped[str] = mapped_column(String(20))  # approved | rejected
+    rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    rejection_category: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    comments: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
@@ -325,6 +422,10 @@ class RepairApproval(Base):
     decided_by_user_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True
     )
+    decided_by_role: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    management_authority_at_decision: Mapped[Optional[str]] = mapped_column(
+        String(20), nullable=True
+    )
     decision_comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
@@ -340,10 +441,19 @@ class ApprovalEvent(Base):
     approval_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("repair_approvals.id", ondelete="CASCADE"), index=True
     )
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     # created | approved | rejected | more_info_requested | resubmitted
     event_type: Mapped[str] = mapped_column(String(40))
     actor_user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
     actor_role: Mapped[str] = mapped_column(String(40))
+    management_authority_at_decision: Mapped[Optional[str]] = mapped_column(
+        String(20), nullable=True
+    )
     comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
@@ -474,24 +584,71 @@ class PropertyDocument(Base):
 # 6. Notifications, Preferences & JWT Logout Revocation
 # ---------------------------------------------------------------------------
 
+class NotificationOutbox(Base):
+    """Durable transactional outbox for reliable, idempotent workflow notification dispatch."""
+
+    __tablename__ = "notification_outbox"
+    __table_args__ = (
+        Index("ix_notif_outbox_status_retry", "status", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_identifier: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    event_key: Mapped[str] = mapped_column(String(60), index=True)
+    category: Mapped[str] = mapped_column(String(40), default="system")
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    actor_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # pending | processing | processed | failed | dead_letter
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
 class Notification(Base):
     """User-scoped notification inbox for Owner, Manager, Tenant & Technician."""
 
     __tablename__ = "notifications"
     __table_args__ = (
         Index("ix_notifications_user_read", "user_id", "is_read"),
+        Index("ix_notifications_user_category", "user_id", "category"),
+        UniqueConstraint("user_id", "event_identifier", name="uq_notifications_user_event_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    booking_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("maintenance_requests.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     title: Mapped[str] = mapped_column(String(200))
     message: Mapped[str] = mapped_column(Text)
     type: Mapped[str] = mapped_column(String(30), default="info")  # critical|warning|info|success
+    category: Mapped[str] = mapped_column(String(40), default="system")
     event_key: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    event_identifier: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     entity_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     entity_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    metadata_json: Mapped[Optional[dict[str, Any]]] = mapped_column("metadata", JSON, nullable=True)
+    outbox_event_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("notification_outbox.id", ondelete="SET NULL"), nullable=True
+    )
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     read_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)

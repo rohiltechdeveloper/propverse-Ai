@@ -3,7 +3,8 @@
 from datetime import date, timedelta
 
 from app.config import settings
-from app.models import Lease, MaintenanceRequest, Payment, PropertyStatus, Role, Unit, User
+from app.models import Lease, MaintenanceRequest, Payment, Property, PropertyStatus, Role, Unit, User
+from app.owner_manager_models import ManagerAssignment
 from app.pro_models import ProProfile
 from app.security import create_token, hash_password
 
@@ -370,3 +371,313 @@ def test_cors_default_origins_are_explicit_not_wildcard():
     """Verify default CORS origins list excludes wildcard '*'."""
     assert "*" not in settings.cors_origins_list
     assert len(settings.cors_origins_list) >= 1
+
+
+def test_post_properties_prevents_manager_ownership_and_assignment_injection(
+    client, db_session, seeded_data
+):
+    """Issue A: Managers cannot create properties; Owner/Admin creation validates referenced users."""
+    owner_b, owner_b_tok = _make_user(
+        db_session, email="owner_b_post@example.com", role=Role.owner, name="Owner B"
+    )
+    mgr_1, mgr_1_tok = _make_user(
+        db_session, email="mgr1_post@example.com", role=Role.manager, name="Manager 1"
+    )
+    mgr_2, _ = _make_user(
+        db_session, email="mgr2_post@example.com", role=Role.manager, name="Manager 2"
+    )
+    _, admin_tok = _make_user(
+        db_session, email="admin_post@example.com", role=Role.admin, name="Admin Post"
+    )
+    initial_count = db_session.query(Property).count()
+
+    base_payload = {
+        "title": "Injected Tower",
+        "property_type": "apartment",
+        "area": "Downtown",
+    }
+
+    # Manager rejected when passing another Owner's ID, another Manager's ID, or omitting owner_id
+    for attempt in (
+        {**base_payload, "owner_id": owner_b.id, "manager_id": mgr_1.id},
+        {**base_payload, "owner_id": seeded_data["owner_a"].id, "manager_id": mgr_2.id},
+        {**base_payload},
+    ):
+        resp = client.post("/api/properties", headers=_auth(mgr_1_tok), json=attempt)
+        assert resp.status_code == 403
+    assert db_session.query(Property).count() == initial_count
+
+    # Owner cannot spoof another owner_id
+    spoof = client.post(
+        "/api/properties",
+        headers=_auth(seeded_data["tokens"]["owner_a"]),
+        json={**base_payload, "owner_id": owner_b.id},
+    )
+    assert spoof.status_code == 403
+    assert db_session.query(Property).count() == initial_count
+
+    # Invalid / nonexistent / wrong-role owner_id or manager_id rejected cleanly
+    for bad_payload in (
+        {**base_payload, "owner_id": 999999},
+        {**base_payload, "owner_id": seeded_data["tenant_a"].id},
+        {**base_payload, "owner_id": owner_b.id, "manager_id": 999999},
+        {**base_payload, "owner_id": owner_b.id, "manager_id": seeded_data["provider"].id},
+    ):
+        bad = client.post("/api/properties", headers=_auth(admin_tok), json=bad_payload)
+        assert bad.status_code == 400
+    assert db_session.query(Property).count() == initial_count
+
+    # Authorized Owner creation forces owner_id=user.id and syncs active ManagerAssignment
+    owner_ok = client.post(
+        "/api/properties",
+        headers=_auth(owner_b_tok),
+        json={**base_payload, "title": "Owner Villa", "manager_id": mgr_1.id},
+    )
+    assert owner_ok.status_code == 200
+    owner_prop_id = owner_ok.json()["id"]
+    assert owner_ok.json()["owner_id"] == owner_b.id
+    assert owner_ok.json()["manager_id"] == mgr_1.id
+    ma = (
+        db_session.query(ManagerAssignment)
+        .filter(ManagerAssignment.property_id == owner_prop_id, ManagerAssignment.status == "active")
+        .first()
+    )
+    assert ma is not None and ma.manager_id == mgr_1.id
+
+    # Authorized Admin creation with validated Owner + Manager succeeds
+    admin_ok = client.post(
+        "/api/properties",
+        headers=_auth(admin_tok),
+        json={**base_payload, "title": "Admin Complex", "owner_id": owner_b.id, "manager_id": mgr_2.id},
+    )
+    assert admin_ok.status_code == 200
+    assert admin_ok.json()["owner_id"] == owner_b.id
+    assert admin_ok.json()["manager_id"] == mgr_2.id
+
+
+def test_put_properties_preserves_ownership_on_partial_update_and_blocks_manager_mutation(
+    client, db_session, seeded_data
+):
+    """Issue B: PUT preserves omitted fields, blocks manager ownership/assignment changes, and syncs ManagerAssignment."""
+    owner_b, _ = _make_user(
+        db_session, email="owner_b_put@example.com", role=Role.owner, name="Owner B"
+    )
+    mgr_1, mgr_1_tok = _make_user(
+        db_session, email="mgr1_put@example.com", role=Role.manager, name="Mgr 1"
+    )
+    mgr_2, mgr_2_tok = _make_user(
+        db_session, email="mgr2_put@example.com", role=Role.manager, name="Mgr 2"
+    )
+    admin_u, admin_tok = _make_user(
+        db_session, email="admin_put@example.com", role=Role.admin, name="Admin Put"
+    )
+
+    prop = seeded_data["prop_a"]
+    prop.manager_id = mgr_1.id
+    db_session.add(
+        ManagerAssignment(
+            owner_id=prop.owner_id,
+            property_id=prop.id,
+            manager_id=mgr_1.id,
+            status="active",
+            assigned_by_user_id=admin_u.id,
+        )
+    )
+    db_session.commit()
+
+    # Admin updates title only -> ownership & assignment & rent preserved
+    r1 = client.put(
+        f"/api/properties/{prop.id}",
+        headers=_auth(admin_tok),
+        json={"title": "Palm View Renamed"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["title"] == "Palm View Renamed"
+    assert r1.json()["owner_id"] == seeded_data["owner_a"].id
+    assert r1.json()["manager_id"] == mgr_1.id
+    assert r1.json()["rent_amount"] == 8000.0
+
+    # Admin updates rent only -> ownership & assignment preserved
+    r2 = client.put(
+        f"/api/properties/{prop.id}",
+        headers=_auth(admin_tok),
+        json={"rent_amount": 9200},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["rent_amount"] == 9200.0
+    assert r2.json()["owner_id"] == seeded_data["owner_a"].id
+    assert r2.json()["manager_id"] == mgr_1.id
+
+    # Manager updates allowed operational field omitting owner_id/manager_id -> succeeds cleanly
+    r3 = client.put(
+        f"/api/properties/{prop.id}",
+        headers=_auth(mgr_1_tok),
+        json={"area": "Dubai Marina"},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["area"] == "Dubai Marina"
+    assert r3.json()["owner_id"] == seeded_data["owner_a"].id
+    assert r3.json()["manager_id"] == mgr_1.id
+
+    # Manager attempting to change owner_id or manager_id (including explicit null) -> 403
+    for forbidden_patch in (
+        {"owner_id": owner_b.id},
+        {"owner_id": None},
+        {"manager_id": mgr_2.id},
+        {"manager_id": None},
+    ):
+        denied = client.put(
+            f"/api/properties/{prop.id}",
+            headers=_auth(mgr_1_tok),
+            json=forbidden_patch,
+        )
+        assert denied.status_code == 403
+
+    db_session.expire_all()
+    prop_check = db_session.get(Property, prop.id)
+    assert prop_check.owner_id == seeded_data["owner_a"].id
+    assert prop_check.manager_id == mgr_1.id
+
+    # Owner cannot clear/transfer ownership via PUT, but can reassign manager_id cleanly
+    assert (
+        client.put(
+            f"/api/properties/{prop.id}",
+            headers=_auth(seeded_data["tokens"]["owner_a"]),
+            json={"owner_id": owner_b.id},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.put(
+            f"/api/properties/{prop.id}",
+            headers=_auth(seeded_data["tokens"]["owner_a"]),
+            json={"owner_id": None},
+        ).status_code
+        == 403
+    )
+
+    reassigned = client.put(
+        f"/api/properties/{prop.id}",
+        headers=_auth(seeded_data["tokens"]["owner_a"]),
+        json={"manager_id": mgr_2.id},
+    )
+    assert reassigned.status_code == 200
+    assert reassigned.json()["manager_id"] == mgr_2.id
+
+    # ManagerAssignment history archived mgr_1 ('ended') and activated mgr_2 ('active')
+    assignments = (
+        db_session.query(ManagerAssignment)
+        .filter(ManagerAssignment.property_id == prop.id)
+        .all()
+    )
+    assert {a.manager_id: a.status for a in assignments} == {mgr_1.id: "ended", mgr_2.id: "active"}
+    assert client.get(f"/api/properties/{prop.id}", headers=_auth(mgr_1_tok)).status_code == 404
+    assert client.put(f"/api/properties/{prop.id}", headers=_auth(mgr_1_tok), json={"area": "JVC"}).status_code == 403
+    assert client.get(f"/api/v1/properties/{prop.id}", headers=_auth(mgr_1_tok)).status_code == 403
+    assert client.get(f"/api/properties/{prop.id}", headers=_auth(mgr_2_tok)).status_code == 200
+
+    # Explicit null manager_id by Owner unassigns manager and ends active ManagerAssignment
+    unassigned = client.put(
+        f"/api/properties/{prop.id}",
+        headers=_auth(seeded_data["tokens"]["owner_a"]),
+        json={"manager_id": None},
+    )
+    assert unassigned.status_code == 200
+    assert unassigned.json()["manager_id"] is None
+    assert client.get(f"/api/properties/{prop.id}", headers=_auth(mgr_2_tok)).status_code == 404
+    assert client.put(f"/api/properties/{prop.id}", headers=_auth(mgr_2_tok), json={"area": "JVC"}).status_code == 403
+
+
+def test_get_users_manager_active_lease_scoping_and_role_preservation(
+    client, db_session, seeded_data
+):
+    """Issue C: GET /api/users exposes only active-lease tenants for manager's assigned properties."""
+    owner_b, _ = _make_user(
+        db_session, email="owner_b_users@example.com", role=Role.owner, name="Owner B"
+    )
+    mgr_1, mgr_1_tok = _make_user(
+        db_session, email="mgr1_users@example.com", role=Role.manager, name="Mgr 1"
+    )
+    mgr_2, mgr_2_tok = _make_user(
+        db_session, email="mgr2_users@example.com", role=Role.manager, name="Mgr 2"
+    )
+    former_tenant, _ = _make_user(
+        db_session, email="former_tenant@example.com", role=Role.tenant, name="Former Tenant"
+    )
+    admin_u, admin_tok = _make_user(
+        db_session, email="admin_users@example.com", role=Role.admin, name="Admin Users"
+    )
+
+    seeded_data["prop_a"].manager_id = mgr_1.id
+    seeded_data["prop_b"].owner_id = owner_b.id
+    seeded_data["prop_b"].manager_id = mgr_2.id
+
+    # Inactive/expired lease for former_tenant on mgr_1's prop_a must NOT be visible to mgr_1
+    inactive_lease = Lease(
+        unit_id=seeded_data["unit_a"].id,
+        tenant_id=former_tenant.id,
+        start_date=date.today() - timedelta(days=400),
+        end_date=date.today() - timedelta(days=35),
+        rent_amount=7500,
+        is_active=False,
+    )
+    db_session.add(inactive_lease)
+    db_session.commit()
+
+    # mgr_1 sees active tenant_a, owner_a, self, and active provider; NOT former_tenant, tenant_b, owner_b, mgr_2
+    r1 = client.get("/api/users", headers=_auth(mgr_1_tok))
+    assert r1.status_code == 200
+    ids_1 = {u["id"] for u in r1.json()}
+    assert seeded_data["tenant_a"].id in ids_1
+    assert seeded_data["owner_a"].id in ids_1
+    assert mgr_1.id in ids_1
+    assert seeded_data["provider"].id in ids_1
+    assert former_tenant.id not in ids_1
+    assert seeded_data["tenant_b"].id not in ids_1
+    assert owner_b.id not in ids_1
+    assert mgr_2.id not in ids_1
+
+    # mgr_2 sees tenant_b and owner_b, never tenant_a or former_tenant
+    r2 = client.get("/api/users", headers=_auth(mgr_2_tok))
+    assert r2.status_code == 200
+    ids_2 = {u["id"] for u in r2.json()}
+    assert seeded_data["tenant_b"].id in ids_2
+    assert owner_b.id in ids_2
+    assert seeded_data["tenant_a"].id not in ids_2
+    assert former_tenant.id not in ids_2
+
+    # Ending mgr_1 assignment revokes visibility immediately
+    db_session.add(
+        ManagerAssignment(
+            owner_id=seeded_data["owner_a"].id,
+            property_id=seeded_data["prop_a"].id,
+            manager_id=mgr_1.id,
+            status="ended",
+            assigned_by_user_id=admin_u.id,
+        )
+    )
+    seeded_data["prop_a"].manager_id = None
+    db_session.commit()
+    r1_revoked = client.get("/api/users", headers=_auth(mgr_1_tok))
+    assert r1_revoked.status_code == 200
+    revoked_ids = {u["id"] for u in r1_revoked.json()}
+    assert seeded_data["tenant_a"].id not in revoked_ids
+    assert seeded_data["owner_a"].id not in revoked_ids
+
+    # Owner, Tenant, Technician remain forbidden (403); Admin sees all including former_tenant
+    for tok in (
+        seeded_data["tokens"]["owner_a"],
+        seeded_data["tokens"]["tenant_a"],
+        seeded_data["tokens"]["provider"],
+    ):
+        assert client.get("/api/users", headers=_auth(tok)).status_code == 403
+
+    admin_users = client.get("/api/users", headers=_auth(admin_tok))
+    assert admin_users.status_code == 200
+    admin_ids = {u["id"] for u in admin_users.json()}
+    assert {
+        seeded_data["tenant_a"].id,
+        seeded_data["tenant_b"].id,
+        former_tenant.id,
+        owner_b.id,
+    }.issubset(admin_ids)

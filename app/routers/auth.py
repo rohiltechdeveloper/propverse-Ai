@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.constants import SERVICE_TYPES, normalize_skill_to_app, normalize_skill_to_db
 from app.database import get_db
@@ -7,7 +8,13 @@ from app.pro_models import ProProfile
 from app.schemas import (RegisterIn, RegisterProviderIn, LoginIn, TokenOut,
                          UserOut, ProfileUpdateIn, PasswordChangeIn)
 from app.security import hash_password, verify_password, create_token
-from app.deps import get_current_user, require_roles
+from app.deps import (
+    bearer,
+    decode_access_token,
+    get_current_user,
+    require_roles,
+    revoke_token_payload,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
 
@@ -92,6 +99,17 @@ def change_password(data: PasswordChangeIn, db: Session = Depends(get_db),
     user.password_hash = hash_password(data.new_password)
     db.commit()
     return {"message": "Password changed"}
+
+
+@router.post("/logout")
+def logout(
+    cred: HTTPAuthorizationCredentials = Depends(bearer),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    payload = decode_access_token(cred.credentials)
+    revoke_token_payload(db, payload, user.id)
+    return {"message": "Signed out"}
 
 
 @router.post("/create-user/{role}", response_model=UserOut)

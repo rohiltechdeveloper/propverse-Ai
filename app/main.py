@@ -10,6 +10,8 @@ from app.routers import (
     owner_portal,
     manager_portal,
     passport_reports,
+    photo_ai,
+    push,
 )
 
 Base.metadata.create_all(bind=engine)
@@ -36,6 +38,9 @@ app.include_router(portal_auth.router)
 app.include_router(owner_portal.router)
 app.include_router(manager_portal.router)
 app.include_router(passport_reports.router)
+app.include_router(photo_ai.router)
+app.include_router(push.router)
+push.start()
 
 
 @app.get("/")

@@ -500,6 +500,7 @@ def act(mid: int, action: str, data: ActionIn, db: Session = Depends(get_db),
                     "Workflow-governed bookings require mandatory completion submission and tenant verification before closing",
                 )
             m.status = "completed"
+            db.flush()
             set_extra(db, mid, price=data.price, completed_at=now, payment_status="unpaid")
             row_ob = enqueue_workflow_outbox_event(
                 db,

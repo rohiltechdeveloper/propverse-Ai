@@ -51,3 +51,10 @@ app.*.map.json
 .env
 *firebase-adminsdk*.json
 firebase-key.json
+
+.env
+firebase-key.json
+*firebase-adminsdk*.json
+*.jks
+key.properties
+*.bak*

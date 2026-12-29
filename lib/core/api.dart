@@ -102,7 +102,7 @@ class Api {
     final role = (user['role'] ?? '').toString();
     if (role.isNotEmpty && role != _proRole) {
       await logout();
-      throw ApiException('This is the Propverse Pro app for service professionals. Customers please use the Propverse app.');
+      throw ApiException('This is the Propverse Services app for service professionals. Customers please use the Propverse app.');
     }
     try {
       await loadProfile();

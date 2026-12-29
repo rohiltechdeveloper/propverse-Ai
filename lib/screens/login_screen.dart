@@ -62,7 +62,7 @@ class _LoginScreenState extends State<LoginScreen> {
             child: const Column(children: [
               AppLogo(size: 104, onDark: true),
               SizedBox(height: 18),
-              Text('Propverse Pro',
+              Text('Propverse Services',
                   style: TextStyle(color: AppColors.white, fontSize: 30, fontWeight: FontWeight.w800, letterSpacing: -.6)),
               SizedBox(height: 8),
               Text('For plumbers, electricians, painters, carpenters,\ncleaners, AC & appliance experts, drivers and more',
@@ -121,7 +121,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   OutlinedButton(
                     onPressed: () => Navigator.push(
                         context, MaterialPageRoute(builder: (_) => const SignupFlow())),
-                    child: const Text('Become a Propverse Pro'),
+                    child: const Text('Join Propverse Services'),
                   ),
                 ]),
               ),

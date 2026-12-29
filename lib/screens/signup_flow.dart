@@ -275,7 +275,7 @@ class _SignupFlowState extends State<SignupFlow> {
       ]);
     }
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _title('Create your account', 'Join Propverse Pro and start getting house service jobs near you.'),
+      _title('Create your account', 'Join Propverse Services and start getting house service jobs near you.'),
       TextField(
           controller: name,
           textCapitalization: TextCapitalization.words,

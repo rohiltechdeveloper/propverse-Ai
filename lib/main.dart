@@ -30,7 +30,7 @@ class _ProAppState extends State<ProApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Propverse Pro',
+      title: 'Propverse Services',
       navigatorKey: navKey,
       debugShowCheckedModeBanner: false,
       theme: appTheme,

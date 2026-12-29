@@ -14,7 +14,7 @@ class SplashScreen extends StatelessWidget {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           AppLogo(size: 140, onDark: true),
           SizedBox(height: 22),
-          Text('Propverse Pro',
+          Text('Propverse Services',
               style: TextStyle(color: AppColors.white, fontSize: 28, fontWeight: FontWeight.w800, letterSpacing: -.6)),
           SizedBox(height: 6),
           Text('Earn doing what you do best', style: TextStyle(color: AppColors.onDarkMuted)),

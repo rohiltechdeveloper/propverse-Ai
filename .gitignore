@@ -51,3 +51,5 @@ app.*.map.json
 .env
 *firebase-adminsdk*.json
 firebase-key.json
+
+web/firebase-messaging-sw.js

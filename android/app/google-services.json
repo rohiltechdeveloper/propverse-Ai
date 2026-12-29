@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "76906506360",
+    "project_id": "propverse-ai",
+    "storage_bucket": "propverse-ai.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:76906506360:android:1a677c995ae9e28341e58d",
+        "android_client_info": {
+          "package_name": "com.example.propverse_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCfJ8TpaE5ZW0sMMUajHZqQgXT0cyvOgms"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:76906506360:android:de41477e70c0f04441e58d",
+        "android_client_info": {
+          "package_name": "com.rohil.propverse_technician"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCfJ8TpaE5ZW0sMMUajHZqQgXT0cyvOgms"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

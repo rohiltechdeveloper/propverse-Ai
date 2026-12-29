@@ -177,6 +177,11 @@ class Api {
       _send('POST', '/geo/bookings/$id', body: {'lat': lat, 'lng': lng});
 
   // ---------- AI triage (tier) ----------
+  static Future<List<Map<String, dynamic>>> recommendedTechnicians(int id) async =>
+      (await _send('GET', '/ai/bookings/$id/recommended-technicians') as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+
   /// Null when this booking has not been analysed yet (404).
   static Future<Map<String, dynamic>?> workflow(int id) async {
     try {

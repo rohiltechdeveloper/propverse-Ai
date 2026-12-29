@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
   import '../core/models.dart';
   import '../theme.dart';
   import '../ui/ui_kit.dart';
+  import 'recommended_technicians.dart';
 
   class BookingDetailScreen extends StatefulWidget {
     final int id;
@@ -255,6 +256,7 @@ import 'package:flutter/material.dart';
                     _Header(bk),
                     const SizedBox(height: 16),
                     _aiCard(),
+                    if (bk.status == 'pending') RecommendedTechnicians(bk.id),
                     const SizedBox(height: 16),
                     if (bk.status == 'cancelled')
                       AppCard(

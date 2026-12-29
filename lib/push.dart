@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import 'core/api.dart';
+import 'screens/booking_detail_screen.dart';
 import 'firebase_options.dart';
 
 String? _sent; // login + phone token already saved on the server
@@ -43,6 +44,18 @@ Future<void> startPush(GlobalKey<NavigatorState> navKey) async {
     save();
     Timer.periodic(const Duration(seconds: 10), (_) => save());
 
+    // Tapped notification (app in background / closed) -> open that booking.
+    void open(RemoteMessage? m) {
+      final id = int.tryParse('${m?.data['booking_id'] ?? ''}');
+      if (id == null || Api.token == null) return;
+      navKey.currentState?.push(
+          MaterialPageRoute(builder: (_) => BookingDetailScreen(id: id)));
+    }
+
+    FirebaseMessaging.onMessageOpenedApp.listen(open);
+    Future.delayed(const Duration(milliseconds: 1500),
+        () async => open(await messaging.getInitialMessage()));
+
     // App open: Android shows nothing by itself, so show a message bar.
     FirebaseMessaging.onMessage.listen((m) {
       Api.notify(); // refresh the bell count
@@ -55,4 +68,4 @@ Future<void> startPush(GlobalKey<NavigatorState> navKey) async {
   } catch (e) {
     debugPrint('Push setup failed: $e'); // the app still works without push
   }
-} 
+}

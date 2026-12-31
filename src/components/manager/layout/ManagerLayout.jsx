@@ -6,6 +6,7 @@ import { managerComplaintService } from '../../../services/managerComplaintServi
 import { managerPropertyService } from '../../../services/managerPropertyService';
 import { managerRepairService } from '../../../services/managerRepairService';
 import { managerService } from '../../../services/managerService';
+import { ManagerMobileBottomNav } from './ManagerMobileBottomNav';
 import { ManagerSidebar } from './ManagerSidebar';
 import { ManagerTopbar } from './ManagerTopbar';
 
@@ -93,7 +94,7 @@ export function ManagerLayout() {
   };
 
   return (
-    <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+    <div className="flex min-h-screen bg-[#FBF9FC] text-[#0F172A]">
       <ManagerSidebar
         collapsed={collapsed}
         onToggleCollapse={() => setCollapsed((c) => !c)}
@@ -115,12 +116,17 @@ export function ManagerLayout() {
           searchIndex={searchIndex}
         />
 
-        <main className="flex-1 px-4 py-6 sm:px-6">
+        <main className="flex-1 px-4 py-5 pb-24 sm:px-6 lg:pb-8">
           <div className="mx-auto max-w-7xl">
             <Outlet context={{ refreshShellData: loadShellData }} />
           </div>
         </main>
       </div>
+
+      <ManagerMobileBottomNav
+        onOpenMore={() => setMobileOpen(true)}
+        openComplaintsCount={badges.complaints || 0}
+      />
     </div>
   );
 }

@@ -1,0 +1,11 @@
+{
+  "name": "PROPVERSE AI — Property Manager App",
+  "short_name": "PropVerse Ops",
+  "description": "AI-powered property maintenance & operations app for Property Managers.",
+  "start_url": "/manager/dashboard",
+  "display": "standalone",
+  "background_color": "#FBF9FC",
+  "theme_color": "#0F2442",
+  "orientation": "portrait-primary",
+  "icons": []
+}

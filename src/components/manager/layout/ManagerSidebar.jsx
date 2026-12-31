@@ -22,7 +22,6 @@ import {
 import { NavLink } from 'react-router-dom';
 import { MANAGER_NAV_SECTIONS } from '../../../constants/domain';
 import { cn } from '../../../utils/formatters';
-import { PropverseLogo } from './PropverseLogo';
 
 const ICON_MAP = {
   LayoutDashboard,
@@ -42,6 +41,24 @@ const ICON_MAP = {
   UserCircle,
 };
 
+function BrandMark({ collapsed }) {
+  return (
+    <div className="flex items-center gap-2.5">
+      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#059669] text-white shadow-sm">
+        <Building2 className="h-5 w-5" />
+      </div>
+      {!collapsed && (
+        <div className="leading-tight">
+          <p className="text-sm font-bold tracking-tight text-white">
+            PROPVERSE <span className="text-[#34D399]">AI</span>
+          </p>
+          <p className="text-[10px] font-medium text-emerald-300">Property Manager</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function SidebarInner({
   collapsed,
   onToggleCollapse,
@@ -53,20 +70,20 @@ function SidebarInner({
   onLogout,
 }) {
   return (
-    <div className="flex h-full flex-col border-r border-[#E2E8F0] bg-white">
+    <div className="flex h-full flex-col border-r border-[#000E26] bg-[#0F2442] text-white">
       <div
         className={cn(
-          'flex h-16 shrink-0 items-center border-b border-[#E2E8F0] px-4',
+          'flex h-16 shrink-0 items-center border-b border-white/10 px-4',
           collapsed ? 'justify-center' : 'justify-between'
         )}
       >
-        <PropverseLogo collapsed={collapsed} />
+        <BrandMark collapsed={collapsed} />
         {!showMobileClose && (
           <button
             type="button"
             onClick={onToggleCollapse}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#E2E8F0] text-[#64748B] hover:bg-slate-50 hover:text-[#0F172A]"
+            className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/15 text-slate-300 hover:bg-white/10 hover:text-white"
           >
             {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
           </button>
@@ -76,26 +93,18 @@ function SidebarInner({
             type="button"
             onClick={onCloseMobile}
             aria-label="Close navigation menu"
-            className="rounded-md p-1.5 text-[#64748B] hover:bg-slate-100 lg:hidden"
+            className="rounded-md p-1.5 text-slate-300 hover:bg-white/10 lg:hidden"
           >
             <X className="h-5 w-5" />
           </button>
         )}
       </div>
 
-      {!collapsed && (
-        <div className="border-b border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2">
-          <span className="inline-flex items-center rounded bg-blue-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#2563EB]">
-            PROPERTY MANAGER
-          </span>
-        </div>
-      )}
-
       <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4" aria-label="Manager sidebar navigation">
         {MANAGER_NAV_SECTIONS.map((section) => (
           <div key={section.heading}>
             {!collapsed && (
-              <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+              <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 {section.heading}
               </p>
             )}
@@ -114,8 +123,8 @@ function SidebarInner({
                         'group flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors',
                         collapsed && 'justify-center px-2',
                         isActive
-                          ? 'bg-[#2563EB]/10 text-[#2563EB]'
-                          : 'text-[#64748B] hover:bg-slate-100/80 hover:text-[#0F172A]'
+                          ? 'bg-[#059669] text-white shadow-sm'
+                          : 'text-slate-300 hover:bg-white/10 hover:text-white'
                       )
                     }
                   >
@@ -124,7 +133,7 @@ function SidebarInner({
                         <Icon
                           className={cn(
                             'h-4 w-4 shrink-0',
-                            isActive ? 'text-[#2563EB]' : 'text-[#64748B] group-hover:text-[#0F172A]'
+                            isActive ? 'text-white' : 'text-slate-300 group-hover:text-white'
                           )}
                           aria-hidden="true"
                         />
@@ -132,10 +141,10 @@ function SidebarInner({
                         {!collapsed && badgeCount > 0 && (
                           <span
                             className={cn(
-                              'inline-flex min-w-5 items-center justify-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold',
+                              'inline-flex min-w-5 items-center justify-center rounded-md px-1.5 py-0.5 text-[10px] font-bold',
                               item.key === 'complaints'
-                                ? 'bg-red-50 text-[#DC2626]'
-                                : 'bg-blue-50 text-[#2563EB]'
+                                ? 'bg-red-500 text-white'
+                                : 'bg-amber-400 text-[#000E26]'
                             )}
                           >
                             {badgeCount}
@@ -151,20 +160,20 @@ function SidebarInner({
         ))}
       </nav>
 
-      <div className="border-t border-[#E2E8F0] p-3">
+      <div className="border-t border-white/10 p-3">
         <div
           className={cn(
-            'flex items-center gap-2.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2',
+            'flex items-center gap-2.5 rounded-lg border border-white/10 bg-[#000E26]/60 p-2',
             collapsed && 'justify-center'
           )}
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-xs font-semibold text-white">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#059669] text-xs font-bold text-white">
             {user?.avatarInitials || 'PM'}
           </div>
           {!collapsed && (
             <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-semibold text-[#0F172A]">{user?.name || 'Alex Morgan'}</p>
-              <p className="truncate text-[11px] text-[#64748B]">Property Manager</p>
+              <p className="truncate text-xs font-semibold text-white">{user?.name || 'Property Manager'}</p>
+              <p className="truncate text-[11px] text-emerald-300">Property Manager</p>
             </div>
           )}
         </div>
@@ -173,7 +182,7 @@ function SidebarInner({
           onClick={onLogout}
           title="Logout"
           className={cn(
-            'mt-2 flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium text-[#64748B] hover:bg-red-50 hover:text-[#DC2626]',
+            'mt-2 flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-red-500/20 hover:text-red-200',
             collapsed && 'justify-center px-2'
           )}
         >
@@ -216,7 +225,7 @@ export function ManagerSidebar({
       {mobileOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-[#000E26]/60 backdrop-blur-[1px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />

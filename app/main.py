@@ -5,6 +5,7 @@ from app.database import Base, engine
 from app import models, pro_models, owner_manager_models  # noqa: F401  (register tables)
 from app.routers import (
     auth,
+    discovery,
     properties,
     portal_auth,
     owner_portal,
@@ -14,7 +15,13 @@ from app.routers import (
     push,
 )
 
-Base.metadata.create_all(bind=engine)
+def is_auto_schema_creation_enabled() -> bool:
+    """Return True strictly when explicitly opted in via AUTO_CREATE_TABLES=true."""
+    return bool(settings.AUTO_CREATE_TABLES)
+
+
+if is_auto_schema_creation_enabled():
+    Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Propverse Services API", version="2.1")
 
@@ -27,6 +34,8 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(properties.router)
+app.include_router(discovery.router)
+app.include_router(discovery.ai_search_router)
 if settings.ENABLE_AI_ROUTER:
     # Legacy operations/services routers depend on `tier_workflow_service` -> external AI repo
     from app.routers import ai, operations, services

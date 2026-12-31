@@ -20,6 +20,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -794,3 +795,94 @@ class AIInsightSnapshot(Base):
     recommendations_json: Mapped[str] = mapped_column(Text)  # JSON array stored portably across MySQL/SQLite
     advisory_only: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ---------------------------------------------------------------------------
+# 8. Durable LangGraph Checkpoints & Property Verification Runs
+# ---------------------------------------------------------------------------
+
+class LangGraphCheckpoint(Base):
+    """Durable SQL-backed LangGraph checkpoint header (zero raw binary document bytes)."""
+
+    __tablename__ = "lg_checkpoints"
+    __table_args__ = (
+        Index("ix_lg_cp_thread_ns_parent", "thread_id", "checkpoint_ns", "parent_checkpoint_id"),
+    )
+
+    thread_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(160), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    parent_checkpoint_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    checkpoint_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    checkpoint_blob: Mapped[bytes] = mapped_column(LargeBinary(16_777_215), nullable=False)
+    metadata_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    metadata_blob: Mapped[bytes] = mapped_column(LargeBinary(16_777_215), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class LangGraphCheckpointBlob(Base):
+    """Durable SQL-backed LangGraph serialized channel values."""
+
+    __tablename__ = "lg_checkpoint_blobs"
+
+    thread_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(160), primary_key=True, default="")
+    channel: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    value_blob: Mapped[bytes] = mapped_column(LargeBinary(16_777_215), nullable=False)
+
+
+class LangGraphCheckpointWrite(Base):
+    """Durable SQL-backed LangGraph pending writes for interrupted & resumed steps."""
+
+    __tablename__ = "lg_checkpoint_writes"
+
+    thread_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(160), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    write_idx: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel: Mapped[str] = mapped_column(String(128), nullable=False)
+    task_path: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    value_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    value_blob: Mapped[bytes] = mapped_column(LargeBinary(16_777_215), nullable=False)
+
+
+class PropertyVerificationRun(Base):
+    """Tracks ownership-scoped document verification workflow threads & concurrent resume locks."""
+
+    __tablename__ = "property_verification_runs"
+    __table_args__ = (
+        Index("ix_pvr_property_status", "property_id", "workflow_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    owner_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    initiated_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    verification_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    job_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    verification_scenario: Mapped[str] = mapped_column(
+        String(80), default="property_ownership_verification"
+    )
+    workflow_status: Mapped[str] = mapped_column(String(40), default="running")
+    selected_action: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    publication_decision: Mapped[str] = mapped_column(String(40), default="not_evaluated")
+    publication_status: Mapped[str] = mapped_column(String(40), default="unpublished")
+    risk_level: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    risk_score: Mapped[Optional[float]] = mapped_column(Numeric(6, 2), nullable=True)
+    risk_summary_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    publication_evidence_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    final_report_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    is_resuming: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+

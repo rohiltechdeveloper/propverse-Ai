@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime, date
 from sqlalchemy import (String, Integer, Numeric, Date, DateTime, Text,
-                        ForeignKey, Enum, Boolean)
+                        ForeignKey, Enum, Boolean, JSON)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -58,6 +58,23 @@ class Property(Base):
         nullable=False,
         default=ManagementAuthority.owner,
         server_default="owner",
+    )
+    listing_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="rent", server_default="rent"
+    )
+    sale_price: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    currency: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="AED", server_default="AED"
+    )
+    budget_period: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    bathrooms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    area_sqft: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    furnishing: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    parking_spaces: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    amenities_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    land_use_category: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    is_published: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     units = relationship("Unit", back_populates="property", cascade="all, delete")

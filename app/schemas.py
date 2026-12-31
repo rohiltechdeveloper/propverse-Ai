@@ -58,6 +58,17 @@ class PropertyIn(BaseModel):
     owner_id: int | None = None
     manager_id: int | None = None
     management_authority: ManagementAuthority = ManagementAuthority.owner
+    listing_type: str = "rent"
+    sale_price: float | None = None
+    currency: str = "AED"
+    budget_period: str | None = None
+    bathrooms: int | None = None
+    area_sqft: float | None = None
+    furnishing: str | None = None
+    parking_spaces: int | None = None
+    amenities_json: list[str] | None = None
+    land_use_category: str | None = None
+    is_published: bool = True
 
 
 class PropertyUpdateIn(BaseModel):
@@ -71,6 +82,17 @@ class PropertyUpdateIn(BaseModel):
     owner_id: int | None = None
     manager_id: int | None = None
     management_authority: ManagementAuthority | None = None
+    listing_type: str | None = None
+    sale_price: float | None = None
+    currency: str | None = None
+    budget_period: str | None = None
+    bathrooms: int | None = None
+    area_sqft: float | None = None
+    furnishing: str | None = None
+    parking_spaces: int | None = None
+    amenities_json: list[str] | None = None
+    land_use_category: str | None = None
+    is_published: bool | None = None
 
 
 class PropertyOut(PropertyIn):

@@ -492,4 +492,146 @@ class VisualInspectionHistoryOut(BaseModel):
     )
 
 
+# ---------------------------------------------------------------------------
+# Property Discovery & Recommendation (Agent 1 Phases 1 & 2)
+# ---------------------------------------------------------------------------
+
+
+class PropertyDiscoverySearchIn(BaseModel):
+    """Natural-language search request anchored strictly to the active Buy/Rent frontend tab."""
+
+    user_query: str = Field(..., min_length=1, max_length=2000)
+    active_tab: Literal["buy", "rent"]
+    conversation_context: Optional[str] = Field(default=None, max_length=2000)
+    max_exact: int = Field(default=20, ge=1, le=50)
+    max_near: int = Field(default=10, ge=0, le=25)
+
+
+class RankedPropertyOut(BaseModel):
+    """Public property listing match (zero owner/tenant PII)."""
+
+    property_id: int
+    title: str
+    listing_type: Literal["sale", "rent"]
+    property_category: str
+    location: Optional[str] = None
+    community: Optional[str] = None
+    price: Optional[float] = None
+    currency: Optional[str] = None
+    budget_period: Optional[str] = None
+    bedrooms: Optional[int] = None
+    bathrooms: Optional[int] = None
+    area_sqft: Optional[float] = None
+    furnishing: Optional[str] = None
+    parking_spaces: Optional[int] = None
+    amenities: list[str] = Field(default_factory=list)
+    land_use_category: Optional[str] = None
+    match_tier: Literal["exact_match", "near_match"]
+    match_score: float = Field(..., ge=0.0, le=100.0)
+    match_reasons: list[str] = Field(default_factory=list)
+    unmatched_preferences: list[str] = Field(default_factory=list)
+    relaxation_notes: list[str] = Field(default_factory=list)
+
+
+class PropertyDiscoverySearchOut(BaseModel):
+    """Structured AI discovery response combining extracted requirements and ranked matches."""
+
+    success: bool
+    active_tab: Literal["buy", "rent"]
+    normalized_listing_type: Literal["sale", "rent"]
+    requirements: Optional[dict[str, Any]] = None
+    intent_conflict: dict[str, Any]
+    exact_matches: list[RankedPropertyOut] = Field(default_factory=list)
+    near_matches: list[RankedPropertyOut] = Field(default_factory=list)
+    total_candidates_evaluated: int = 0
+    clarification_questions: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Property Document Verification & Auto-Publication Schemas
+# ---------------------------------------------------------------------------
+
+
+class PropertyVerificationDocIn(BaseModel):
+    """Submitted document reference or inline text for LangGraph Five-Agent verification."""
+
+    document_id: str = Field(..., min_length=1, max_length=128)
+    property_document_id: Optional[int] = Field(default=None, ge=1)
+    filename: str = Field(default="document.pdf", min_length=1, max_length=255)
+    file_extension: str = Field(default=".pdf", min_length=2, max_length=20)
+    mime_type: str = Field(default="application/pdf", min_length=3, max_length=192)
+    document_type_hint: Optional[str] = Field(default=None, max_length=80)
+    extracted_text: Optional[str] = Field(default=None, max_length=25_000)
+    owner_role: Optional[Literal["owner", "buyer", "seller", "borrower", "developer", "tenant", "other"]] = None
+
+
+class PropertyVerificationEvaluateIn(BaseModel):
+    """Request to evaluate Agents 1–5 verification and property auto-publication eligibility."""
+
+    verification_id: Optional[str] = Field(default=None, max_length=128)
+    verification_scenario: str = Field(default="property_ownership_verification", max_length=80)
+    evaluation_date: Optional[date] = None
+    job_id: Optional[str] = Field(default=None, max_length=128)
+    thread_id: Optional[str] = Field(default=None, max_length=128)
+    document_ids: list[int] = Field(default_factory=list, max_length=50)
+    documents: list[PropertyVerificationDocIn] = Field(default_factory=list, max_length=50)
+
+
+class PropertyVerificationResumeIn(BaseModel):
+    """Request to resume an interrupted verification workflow after review or document correction."""
+
+    thread_id: str = Field(..., min_length=1, max_length=128)
+    job_id: str = Field(..., min_length=1, max_length=128)
+    action: Literal[
+        "approve",
+        "reject",
+        "request_more_documents",
+        "request_manual_verification",
+        "dismiss_finding",
+        "resubmit_documents",
+    ]
+    decision_notes: str = Field(default="", max_length=1000)
+    finding_ids: list[str] = Field(default_factory=list, max_length=100)
+    updated_document_ids: list[int] = Field(default_factory=list, max_length=50)
+    updated_documents: list[PropertyVerificationDocIn] = Field(default_factory=list, max_length=50)
+
+
+class PropertyVerificationPublicationOut(BaseModel):
+    """Consolidated response showing verification decision, risk summary, and MySQL publication state."""
+
+    property_id: int
+    verification_id: str
+    job_id: str
+    thread_id: str
+    workflow_status: str
+    selected_action: Optional[str] = None
+    publication_decision: str
+    publication_status: str
+    is_published: bool = False
+    interrupted_for_human_review: bool = False
+    risk_summary: Optional[dict[str, Any]] = None
+    publication_evidence: Optional[dict[str, Any]] = None
+    final_report: Optional[dict[str, Any]] = None
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PropertyDocumentUploadOut(BaseModel):
+    """Public metadata for uploaded verification document (never exposes private server path)."""
+
+    id: int
+    property_id: int
+    title: str
+    doc_type: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    page_count: int
+    verification: Optional[PropertyVerificationPublicationOut] = None
+
+
+
 

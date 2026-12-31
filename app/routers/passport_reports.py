@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -955,3 +956,174 @@ def run_property_ai_insights(
     db.commit()
     db.refresh(snap)
     return _serialize_ai_snapshot(snap, prop.title)
+
+
+# ---------------------------------------------------------------------------
+# Five-Agent Document Verification & Automatic Publication Endpoints
+# ---------------------------------------------------------------------------
+
+from app.schemas_ai import (
+    PropertyVerificationEvaluateIn,
+    PropertyVerificationResumeIn,
+)
+
+
+@router.post(
+    "/properties/{property_id}/documents/upload",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/pdf": {"schema": {"type": "string", "format": "binary"}},
+                "image/png": {"schema": {"type": "string", "format": "binary"}},
+                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                "image/tiff": {"schema": {"type": "string", "format": "binary"}},
+            },
+        }
+    },
+)
+async def upload_property_document_file(
+    property_id: int,
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=200),
+    title: str = Query(..., min_length=1, max_length=200),
+    doc_type: str = Query(default="Title Deed", max_length=60),
+    document_type_hint: Optional[str] = Query(default=None, max_length=80),
+    expires_at: Optional[date] = Query(default=None),
+    run_verification: bool = Query(default=False),
+    verification_scenario: str = Query(default="property_ownership_verification", max_length=80),
+    evaluation_date: Optional[date] = Query(default=None),
+    thread_id: Optional[str] = Query(default=None, max_length=128),
+    job_id: Optional[str] = Query(default=None, max_length=128),
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    from app.services.ai_document_verification_service import (
+        upload_and_store_property_document,
+    )
+    from app.services.property_document_storage import (
+        PropertyDocumentStorageError,
+        read_limited_request_stream,
+    )
+
+    try:
+        raw_bytes = await read_limited_request_stream(request)
+    except PropertyDocumentStorageError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+
+    declared_mime = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower() or None
+    res = upload_and_store_property_document(
+        db,
+        property_id=property_id,
+        actor_user=user,
+        filename=filename,
+        declared_mime_type=declared_mime,
+        raw_bytes=raw_bytes,
+        title=title,
+        doc_type=doc_type,
+        document_type_hint=document_type_hint,
+        expires_at=expires_at,
+        run_verification=run_verification,
+        verification_scenario=verification_scenario,
+        evaluation_date=evaluation_date,
+        thread_id=thread_id,
+        job_id=job_id,
+    )
+    return res.model_dump(mode="json")
+
+
+@router.get("/properties/{property_id}/documents/{document_id}/download")
+def download_property_document_file(
+    property_id: int,
+    document_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    from app.services.ai_document_verification_service import (
+        retrieve_stored_property_document,
+    )
+
+    doc, raw_bytes = retrieve_stored_property_document(
+        db,
+        property_id=property_id,
+        document_id=document_id,
+        actor_user=user,
+    )
+    return Response(
+        content=raw_bytes,
+        media_type=doc.mime_type or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{doc.filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/properties/{property_id}/verification/runs/{thread_id}")
+def get_property_verification_run(
+    property_id: int,
+    thread_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    from app.services.ai_document_verification_service import (
+        get_property_verification_run_status,
+    )
+
+    res = get_property_verification_run_status(
+        db,
+        property_id=property_id,
+        thread_id=thread_id,
+        actor_user=user,
+    )
+    return res.model_dump(mode="json")
+
+
+@router.post("/properties/{property_id}/verification/evaluate")
+def evaluate_property_verification_publication(
+    property_id: int,
+    data: PropertyVerificationEvaluateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    from app.services.ai_document_verification_service import (
+        evaluate_property_verification_and_publication,
+    )
+
+    res = evaluate_property_verification_and_publication(
+        db,
+        property_id=property_id,
+        actor_user=user,
+        request_in=data,
+    )
+    return res.model_dump(mode="json")
+
+
+@router.post("/properties/{property_id}/verification/resume")
+def resume_property_verification_publication(
+    property_id: int,
+    data: PropertyVerificationResumeIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(
+        require_canonical_roles("property_owner", "property_manager", "super_admin")
+    ),
+):
+    from app.services.ai_document_verification_service import (
+        resume_property_verification_and_publication,
+    )
+
+    res = resume_property_verification_and_publication(
+        db,
+        property_id=property_id,
+        actor_user=user,
+        request_in=data,
+    )
+    return res.model_dump(mode="json")

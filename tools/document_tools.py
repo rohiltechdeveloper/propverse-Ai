@@ -94,7 +94,7 @@ def register_document_tools(
         name="missing_document_request",
         input_model=MissingDocumentRequestInput,
         output_model=MissingDocumentRequestOutput,
-        allowed_roles=frozenset({"ai_orchestrator", "reviewer"}),
+        allowed_roles=frozenset({"ai_orchestrator", "reviewer", "backend_service"}),
         handler=_missing_doc_request,
         is_mock_adapter=True,
     )

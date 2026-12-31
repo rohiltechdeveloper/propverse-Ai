@@ -85,11 +85,13 @@ from workflows.document_verification.error_handler import (
     is_permanent_failure,
     make_safe_error_record,
 )
+from workflows.document_verification.publication_decision import evaluate_publication_decision
 from workflows.document_verification.report_builder import build_final_verification_report
 from workflows.document_verification.state import (
     DocumentVerificationState,
     HumanReviewDecisionInput,
     TransientDocumentVault,
+    WorkflowSubmissionDocument,
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-:.]{0,127}$")
@@ -111,6 +113,8 @@ class WorkflowRuntimeServices:
     vault: TransientDocumentVault = field(default_factory=TransientDocumentVault)
     memory_store: PropertyMemoryStorageProtocol = field(default_factory=InMemoryPropertyMemoryStore)
     tool_registry: Optional[AllowlistedToolRegistry] = None
+    publication_executor: Optional[Any] = None
+    actor_user_id: Optional[int] = None
     tracker: WorkflowExecutionTracker = field(default_factory=WorkflowExecutionTracker)
     notification_outbox: list[dict[str, Any]] = field(default_factory=list)
     decision_policy: DecisionPolicyConfig = field(default_factory=DecisionPolicyConfig)
@@ -824,6 +828,7 @@ def action_execution_node(
             document_store=meta_store,
             property_memory_store=svc.memory_store,
             notification_outbox=svc.notification_outbox,
+            publication_executor=svc.publication_executor,
         )
 
     tool_results: list[dict[str, Any]] = []
@@ -915,12 +920,15 @@ def human_review_node(
     _record_span(svc, job_id, "human_review", t0, status="interrupted")
 
     dec = state.get("decision_result") or {}
+    pre_pub_eval = evaluate_publication_decision(state)
     payload = {
         "verification_id": state.get("verification_id"),
         "job_id": job_id,
         "selected_action": state.get("selected_action"),
         "reason": dec.get("safe_explanation"),
         "human_review_items": state.get("human_review_items") or [],
+        "publication_decision": pre_pub_eval.publication_decision,
+        "risk_summary": pre_pub_eval.risk_summary,
     }
     reviewer_raw = interrupt(payload)
 
@@ -949,6 +957,7 @@ def human_review_node(
         "request_more_documents": "needs_more_information",
         "request_manual_verification": "in_review",
         "dismiss_finding": "resolved",
+        "resubmit_documents": "in_review",
     }
     updated_items: list[dict[str, Any]] = []
     target_findings = set(validated_rev.finding_ids)
@@ -958,11 +967,286 @@ def human_review_node(
             cloned["review_status"] = status_map[validated_rev.action]
         updated_items.append(cloned)
 
-    return {
+    updates: dict[str, Any] = {
         "current_stage": "human_review",
         "workflow_status": "running",
         "human_review_items": updated_items,
         "reviewer_decisions": [rev_record],
+        "resubmit_requested": False,
+    }
+
+    if validated_rev.updated_property_context:
+        merged_ctx = dict(state.get("property_context") or {})
+        merged_ctx.update(validated_rev.updated_property_context)
+        updates["property_context"] = merged_ctx
+
+    if validated_rev.updated_publication_prerequisites is not None:
+        updates["property_publication_prerequisites"] = dict(validated_rev.updated_publication_prerequisites)
+
+    if validated_rev.updated_documents:
+        by_id: dict[str, dict[str, Any]] = {
+            str(d["document_id"]): dict(d)
+            for d in (state.get("document_metadata") or [])
+        }
+        order: list[str] = list(by_id.keys())
+        for raw_doc in validated_rev.updated_documents:
+            doc = WorkflowSubmissionDocument.model_validate(raw_doc)
+            if doc.file_bytes is not None:
+                svc.vault.put(
+                    job_id=job_id,
+                    document_id=doc.document_id,
+                    file_bytes=doc.file_bytes,
+                )
+            if doc.pre_supplied_ocr is not None:
+                svc.pre_supplied_ocr_by_id[doc.document_id] = doc.pre_supplied_ocr
+            if doc.pre_supplied_classification is not None:
+                svc.pre_supplied_clf_by_id[doc.document_id] = doc.pre_supplied_classification
+            if doc.extracted_fields:
+                svc.pre_supplied_fields_by_id[doc.document_id] = list(doc.extracted_fields)
+
+            if doc.document_id not in by_id:
+                order.append(doc.document_id)
+            by_id[doc.document_id] = {
+                "document_id": doc.document_id,
+                "original_filename": doc.original_filename,
+                "file_extension": doc.file_extension,
+                "mime_type": doc.mime_type,
+                "file_size_bytes": len(doc.file_bytes) if doc.file_bytes is not None else doc.file_size_bytes,
+                "requested_languages": list(doc.requested_languages),
+                "document_type_hint": doc.document_type_hint,
+                "extracted_text": doc.extracted_text,
+                "owner_role": doc.owner_role,
+            }
+        updates["document_metadata"] = [by_id[k] for k in order]
+        updates["resubmit_requested"] = True
+
+    return updates
+
+
+def _resolve_numeric_property_id(state: Mapping[str, Any]) -> Optional[int]:
+    prereqs = state.get("property_publication_prerequisites")
+    if isinstance(prereqs, Mapping) and prereqs.get("property_id") is not None:
+        try:
+            pid = int(prereqs["property_id"])
+            if pid >= 1:
+                return pid
+        except (TypeError, ValueError):
+            pass
+    ctx = state.get("property_context")
+    if isinstance(ctx, Mapping) and ctx.get("property_id") is not None:
+        try:
+            pid = int(ctx["property_id"])
+            if pid >= 1:
+                return pid
+        except (TypeError, ValueError):
+            pass
+    prop_ref = state.get("property_reference")
+    if isinstance(prop_ref, str) and prop_ref.isdigit():
+        pid = int(prop_ref)
+        if pid >= 1:
+            return pid
+    return None
+
+
+def evaluate_publication_decision_node(
+    state: DocumentVerificationState,
+    config: RunnableConfig,
+) -> dict[str, Any]:
+    """Final decision checkpoint node evaluating Agents 1–5 + prerequisites."""
+    t0 = time.perf_counter()
+    svc = _get_services(config)
+    job_id = str(state.get("job_id", "UNKNOWN"))
+    pub_eval = evaluate_publication_decision(state)
+    _record_span(svc, job_id, "evaluate_publication_decision", t0)
+    return {
+        "current_stage": "evaluate_publication_decision",
+        "resubmit_requested": False,
+        "publication_decision": pub_eval.publication_decision,
+        "publication_status": pub_eval.current_publication_status,
+        "publication_evidence": pub_eval.publication_evidence,
+        "risk_summary": pub_eval.risk_summary,
+    }
+
+
+def auto_publish_property_node(
+    state: DocumentVerificationState,
+    config: RunnableConfig,
+) -> dict[str, Any]:
+    """Branch A: Authorized idempotent property publication & DB verification."""
+    t0 = time.perf_counter()
+    svc = _get_services(config)
+    job_id = str(state.get("job_id", "UNKNOWN"))
+    verif_id = str(state.get("verification_id", "UNKNOWN"))
+
+    # Defense in depth: re-verify eligibility before calling publication action
+    pub_eval = evaluate_publication_decision(state)
+    if not pub_eval.eligible_for_auto_publish or pub_eval.publication_decision != "auto_publish":
+        _record_span(svc, job_id, "auto_publish_property", t0, status="blocked")
+        return {
+            "current_stage": "auto_publish_property",
+            "publication_decision": pub_eval.publication_decision,
+            "publication_status": pub_eval.current_publication_status,
+            "publication_evidence": pub_eval.publication_evidence,
+            "risk_summary": pub_eval.risk_summary,
+        }
+
+    prop_id = _resolve_numeric_property_id(state)
+    evidence = dict(state.get("publication_evidence") or pub_eval.publication_evidence)
+    risk_summary = dict(state.get("risk_summary") or pub_eval.risk_summary)
+
+    if prop_id is None:
+        evidence["verified_db_state"] = False
+        evidence["publication_note"] = "Auto-publish eligible, but numeric property_id was not supplied."
+        risk_summary["current_publication_status"] = "eligible_pending_backend_commit"
+        _record_span(svc, job_id, "auto_publish_property", t0, status="skipped")
+        return {
+            "current_stage": "auto_publish_property",
+            "publication_decision": "auto_publish",
+            "publication_status": "eligible_pending_backend_commit",
+            "publication_evidence": evidence,
+            "risk_summary": risk_summary,
+        }
+
+    registry = svc.tool_registry
+    if registry is None:
+        meta_store = {
+            str(d["document_id"]): dict(d)
+            for d in (state.get("document_metadata") or [])
+        }
+        registry = create_default_tool_registry(
+            document_store=meta_store,
+            property_memory_store=svc.memory_store,
+            notification_outbox=svc.notification_outbox,
+            publication_executor=svc.publication_executor,
+        )
+
+    risk = state.get("risk_assessment_result") or {}
+    call_ctx = ToolCallContext(
+        job_id=job_id,
+        actor_role=svc.actor_role,
+        idempotency_key=f"publish:{prop_id}:{verif_id}",
+    )
+    payload = {
+        "property_id": prop_id,
+        "verification_id": verif_id,
+        "job_id": job_id,
+        "publication_decision": "auto_publish",
+        "risk_level": str(risk.get("overall_risk_level", "low")),
+        "risk_score": float(risk.get("overall_risk_score", 0.0)),
+        "actor_user_id": svc.actor_user_id,
+        "reason_summary": pub_eval.decision_reasons[0] if pub_eval.decision_reasons else "Verified LOW-risk auto-publish.",
+        "evidence": evidence,
+    }
+
+    try:
+        out_model, audit = registry.execute("property_publication", payload, call_ctx)
+        out_dict = out_model.model_dump(mode="json")
+        action_entry = {
+            "tool_name": "property_publication",
+            "status": audit.status,
+            "audit": audit.model_dump(mode="json"),
+            "output": out_dict,
+        }
+        if out_dict.get("published") and out_dict.get("verified_db_state"):
+            final_pub_status = str(out_dict.get("status") or "published")
+            evidence["verified_db_state"] = True
+            evidence["duplicate_prevented"] = bool(out_dict.get("duplicate_prevented"))
+            evidence["property_id"] = prop_id
+            risk_summary["current_publication_status"] = final_pub_status
+            _record_span(svc, job_id, "auto_publish_property", t0, status="success")
+            return {
+                "current_stage": "auto_publish_property",
+                "publication_decision": "auto_publish",
+                "publication_status": final_pub_status,
+                "publication_evidence": evidence,
+                "risk_summary": risk_summary,
+                "action_results": [action_entry],
+            }
+        if out_dict.get("status") == "skipped":
+            evidence["verified_db_state"] = False
+            risk_summary["current_publication_status"] = "eligible_pending_backend_commit"
+            _record_span(svc, job_id, "auto_publish_property", t0, status="skipped")
+            return {
+                "current_stage": "auto_publish_property",
+                "publication_decision": "auto_publish",
+                "publication_status": "eligible_pending_backend_commit",
+                "publication_evidence": evidence,
+                "risk_summary": risk_summary,
+                "action_results": [action_entry],
+            }
+
+        # Failed DB update or unverified DB state
+        err_msg = str(out_dict.get("error_message") or out_dict.get("audit_note") or "Database publication verification failed.")
+        evidence["verified_db_state"] = False
+        evidence["error_message"] = err_msg
+        risk_summary["current_publication_status"] = "publish_failed"
+        _record_span(svc, job_id, "auto_publish_property", t0, status="failed")
+        return {
+            "current_stage": "auto_publish_property",
+            "publication_decision": "auto_publish",
+            "publication_status": "publish_failed",
+            "publication_evidence": evidence,
+            "risk_summary": risk_summary,
+            "action_results": [action_entry],
+            "errors": [
+                make_safe_error_record(
+                    stage="auto_publish_property",
+                    code=str(out_dict.get("error_code") or "DB_PUBLICATION_FAILED"),
+                    message=err_msg,
+                    recoverable=False,
+                )
+            ],
+        }
+    except Exception as exc:
+        evidence["verified_db_state"] = False
+        evidence["error_code"] = type(exc).__name__
+        risk_summary["current_publication_status"] = "publish_failed"
+        _record_span(svc, job_id, "auto_publish_property", t0, status="failed", detail=type(exc).__name__)
+        return {
+            "current_stage": "auto_publish_property",
+            "publication_decision": "auto_publish",
+            "publication_status": "publish_failed",
+            "publication_evidence": evidence,
+            "risk_summary": risk_summary,
+            "action_results": [
+                {
+                    "tool_name": "property_publication",
+                    "status": "failed",
+                    "error_code": type(exc).__name__,
+                }
+            ],
+            "errors": [
+                make_safe_error_record(
+                    stage="auto_publish_property",
+                    code=type(exc).__name__,
+                    message=f"Property publication failed safely: {exc}",
+                    recoverable=False,
+                )
+            ],
+        }
+
+
+def risk_summary_node(
+    state: DocumentVerificationState,
+    config: RunnableConfig,
+) -> dict[str, Any]:
+    """Branch B: Keep property unpublished and emit complete risk summary + recommendations."""
+    t0 = time.perf_counter()
+    svc = _get_services(config)
+    job_id = str(state.get("job_id", "UNKNOWN"))
+    pub_eval = evaluate_publication_decision(state)
+    pub_status = "blocked" if pub_eval.publication_decision == "block_publication" else "held"
+    risk_summary = dict(pub_eval.risk_summary)
+    risk_summary["current_publication_status"] = pub_status
+    evidence = dict(pub_eval.publication_evidence)
+    evidence["verified_db_state"] = False
+    _record_span(svc, job_id, "risk_summary", t0, status=pub_status)
+    return {
+        "current_stage": "risk_summary",
+        "publication_decision": pub_eval.publication_decision,
+        "publication_status": pub_status,
+        "publication_evidence": evidence,
+        "risk_summary": risk_summary,
     }
 
 

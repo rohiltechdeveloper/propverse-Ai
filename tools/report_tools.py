@@ -56,7 +56,7 @@ def register_report_tools(registry: AllowlistedToolRegistry) -> None:
         name="report_generation",
         input_model=ReportGenerationInput,
         output_model=ReportGenerationOutput,
-        allowed_roles=frozenset({"ai_orchestrator", "reviewer"}),
+        allowed_roles=frozenset({"ai_orchestrator", "reviewer", "backend_service"}),
         handler=_generate,
         is_mock_adapter=False,
     )

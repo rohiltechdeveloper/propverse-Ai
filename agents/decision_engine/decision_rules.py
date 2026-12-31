@@ -193,9 +193,9 @@ def evaluate_deterministic_decision_rules(inp: DecisionEngineInput) -> Determini
             escalation_required=False,
         )
 
-    # 8. Remaining Uncertainty / Review Signals from Agents 1–5
+    # 8. Remaining Uncertainty / Medium-High Risk / Review Signals from Agents 1–5
     needs_review = bool(
-        (risk is not None and risk.human_review_required)
+        (risk is not None and (risk.human_review_required or risk.overall_risk_level in ("medium", "high", "critical", "undetermined")))
         or (cv is not None and cv.human_review_required)
         or (comp is not None and comp.human_review_required)
         or any(

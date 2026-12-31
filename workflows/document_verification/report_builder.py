@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from workflows.document_verification.publication_decision import evaluate_publication_decision
 from workflows.document_verification.state import FinalVerificationReport
 
 
@@ -50,6 +51,20 @@ def build_final_verification_report(state: Mapping[str, Any]) -> FinalVerificati
     else:
         hr_status = "not_required"
 
+    pub_decision = state.get("publication_decision")
+    pub_status = state.get("publication_status")
+    pub_evidence = state.get("publication_evidence")
+    risk_summary = state.get("risk_summary")
+    if not pub_decision or not isinstance(risk_summary, Mapping):
+        pub_eval = evaluate_publication_decision(state)
+        pub_decision = pub_eval.publication_decision
+        pub_status = pub_eval.current_publication_status
+        pub_evidence = pub_eval.publication_evidence
+        risk_summary = pub_eval.risk_summary
+
+    pub_status_str = str(pub_status or "unpublished")
+    is_published = pub_status_str in ("published", "already_published")
+
     now_iso = datetime.now(timezone.utc).isoformat()
     verif_id = str(state.get("verification_id", "UNKNOWN"))
     return FinalVerificationReport(
@@ -73,6 +88,11 @@ def build_final_verification_report(state: Mapping[str, Any]) -> FinalVerificati
         tool_execution_results=list(actions),
         human_review_status=hr_status,
         reviewer_decisions=list(rev_decisions),
+        publication_decision=str(pub_decision or "not_evaluated"),
+        publication_status=pub_status_str,
+        is_published=is_published,
+        publication_evidence=dict(pub_evidence) if isinstance(pub_evidence, Mapping) else None,
+        risk_summary=dict(risk_summary) if isinstance(risk_summary, Mapping) else None,
         errors=list(errors),
         warnings=list(warnings),
         started_at=str(state.get("started_at", now_iso)),

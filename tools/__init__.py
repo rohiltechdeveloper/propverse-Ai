@@ -18,6 +18,7 @@ ALLOWLISTED_TOOL_NAMES: frozenset[str] = frozenset(
         "document_retrieval",
         "missing_document_request",
         "property_lookup",
+        "property_publication",
         "notification_dispatch",
         "report_generation",
     }
@@ -211,6 +212,7 @@ def create_default_tool_registry(
     document_store: Optional[Mapping[str, dict[str, Any]]] = None,
     property_memory_store: Optional[Any] = None,
     notification_outbox: Optional[list[dict[str, Any]]] = None,
+    publication_executor: Optional[Callable[[Any, ToolCallContext], Any]] = None,
 ) -> AllowlistedToolRegistry:
     """Assemble standard allowlisted tools with explicit adapters (non-destructive)."""
     from tools.document_tools import register_document_tools
@@ -220,7 +222,11 @@ def create_default_tool_registry(
 
     registry = AllowlistedToolRegistry()
     register_document_tools(registry, metadata_store=document_store)
-    register_property_tools(registry, memory_store=property_memory_store)
+    register_property_tools(
+        registry,
+        memory_store=property_memory_store,
+        publication_executor=publication_executor,
+    )
     register_notification_tools(registry, outbox=notification_outbox)
     register_report_tools(registry)
     return registry

@@ -28,22 +28,28 @@ from workflows.document_verification.nodes import (
     WorkflowRuntimeServices,
     action_execution_node,
     aggregate_results,
+    auto_publish_property_node,
     decision_engine_node,
+    evaluate_publication_decision_node,
     final_report_node,
     human_review_node,
     initialize_workflow,
     process_single_document,
     retrieve_property_memory_node,
     retry_ocr_documents_node,
+    risk_summary_node,
     run_completeness_node,
     run_cross_verification_node,
     run_risk_assessment_node,
     validate_inputs,
 )
+from workflows.document_verification.publication_decision import evaluate_publication_decision
 from workflows.document_verification.routing import (
     fan_out_documents,
     route_after_action_execution,
     route_after_decision,
+    route_after_human_review,
+    route_after_publication_decision,
     route_after_validation,
 )
 from workflows.document_verification.state import (
@@ -71,6 +77,9 @@ def compile_document_verification_graph(*, checkpointer: Optional[Any] = None) -
     builder.add_node("retry_ocr_documents", retry_ocr_documents_node)
     builder.add_node("action_execution", action_execution_node)
     builder.add_node("human_review", human_review_node)
+    builder.add_node("evaluate_publication_decision", evaluate_publication_decision_node)
+    builder.add_node("auto_publish_property", auto_publish_property_node)
+    builder.add_node("risk_summary", risk_summary_node)
     builder.add_node("final_report", final_report_node)
 
     builder.add_edge(START, "initialize_workflow")
@@ -99,7 +108,7 @@ def compile_document_verification_graph(*, checkpointer: Optional[Any] = None) -
         {
             "retry_ocr_documents": "retry_ocr_documents",
             "action_execution": "action_execution",
-            "final_report": "final_report",
+            "final_report": "evaluate_publication_decision",
         },
     )
     builder.add_edge("retry_ocr_documents", "aggregate_results")
@@ -108,10 +117,27 @@ def compile_document_verification_graph(*, checkpointer: Optional[Any] = None) -
         route_after_action_execution,
         {
             "human_review": "human_review",
-            "final_report": "final_report",
+            "final_report": "evaluate_publication_decision",
         },
     )
-    builder.add_edge("human_review", "final_report")
+    builder.add_conditional_edges(
+        "human_review",
+        route_after_human_review,
+        {
+            "retrieve_property_memory": "retrieve_property_memory",
+            "evaluate_publication_decision": "evaluate_publication_decision",
+        },
+    )
+    builder.add_conditional_edges(
+        "evaluate_publication_decision",
+        route_after_publication_decision,
+        {
+            "auto_publish_property": "auto_publish_property",
+            "risk_summary": "risk_summary",
+        },
+    )
+    builder.add_edge("auto_publish_property", "final_report")
+    builder.add_edge("risk_summary", "final_report")
     builder.add_edge("final_report", END)
 
     return builder.compile(checkpointer=saver)
@@ -141,6 +167,26 @@ def _extract_result_from_snapshot(
     report_dict = values.get("final_report")
     report_obj = FinalVerificationReport.model_validate(report_dict) if report_dict else None
 
+    pub_decision = values.get("publication_decision")
+    pub_status = values.get("publication_status")
+    pub_evidence = values.get("publication_evidence")
+    risk_summary = values.get("risk_summary")
+    if not pub_decision or not isinstance(risk_summary, Mapping):
+        if isinstance(interrupt_payload, Mapping) and interrupt_payload.get("publication_decision"):
+            pub_decision = interrupt_payload.get("publication_decision")
+            risk_summary = interrupt_payload.get("risk_summary")
+            pub_status = (risk_summary or {}).get("current_publication_status", "held")
+            pub_evidence = evaluate_publication_decision(values).publication_evidence
+        else:
+            pub_eval = evaluate_publication_decision(values)
+            pub_decision = pub_eval.publication_decision
+            pub_status = pub_eval.current_publication_status
+            pub_evidence = pub_eval.publication_evidence
+            risk_summary = pub_eval.risk_summary
+
+    pub_status_str = str(pub_status or "unpublished")
+    is_published = pub_status_str in ("published", "already_published")
+
     return WorkflowRunResult(
         verification_id=str(values.get("verification_id", "")),
         job_id=str(values.get("job_id", "")),
@@ -151,6 +197,11 @@ def _extract_result_from_snapshot(
         interrupt_payload=interrupt_payload if isinstance(interrupt_payload, dict) else None,
         selected_action=values.get("selected_action"),
         decision_result=values.get("decision_result"),
+        publication_decision=str(pub_decision or "not_evaluated"),
+        publication_status=pub_status_str,
+        is_published=is_published,
+        publication_evidence=dict(pub_evidence) if isinstance(pub_evidence, Mapping) else None,
+        risk_summary=dict(risk_summary) if isinstance(risk_summary, Mapping) else None,
         final_report=report_obj,
         errors=list(values.get("errors") or []),
         warnings=list(values.get("warnings") or []),
@@ -167,6 +218,7 @@ def run_document_verification_workflow_sync(
     thread_id: Optional[str] = None,
     property_reference: Optional[str] = None,
     property_context: Optional[PropertyVerificationContext | Mapping[str, Any]] = None,
+    property_publication_prerequisites: Optional[Mapping[str, Any]] = None,
     configuration_version: str = "2026.1.0-workflow",
     compiled_graph: Optional[Any] = None,
     runtime_services: Optional[WorkflowRuntimeServices] = None,
@@ -230,6 +282,11 @@ def run_document_verification_workflow_sync(
         "evaluation_date": evaluation_date.isoformat() if isinstance(evaluation_date, date) else str(evaluation_date),
         "property_reference": property_reference,
         "property_context": ctx_dict,
+        "property_publication_prerequisites": (
+            dict(property_publication_prerequisites)
+            if isinstance(property_publication_prerequisites, Mapping)
+            else None
+        ),
         "document_metadata": docs_meta,
         "classification_results": [],
         "ocr_results": [],
@@ -263,6 +320,7 @@ async def run_document_verification_workflow(
     thread_id: Optional[str] = None,
     property_reference: Optional[str] = None,
     property_context: Optional[PropertyVerificationContext | Mapping[str, Any]] = None,
+    property_publication_prerequisites: Optional[Mapping[str, Any]] = None,
     configuration_version: str = "2026.1.0-workflow",
     compiled_graph: Optional[Any] = None,
     runtime_services: Optional[WorkflowRuntimeServices] = None,
@@ -279,6 +337,7 @@ async def run_document_verification_workflow(
         thread_id=thread_id,
         property_reference=property_reference,
         property_context=property_context,
+        property_publication_prerequisites=property_publication_prerequisites,
         configuration_version=configuration_version,
         compiled_graph=compiled_graph,
         runtime_services=runtime_services,
@@ -306,7 +365,34 @@ def resume_document_verification_workflow_sync(
         raise WorkflowRecoveryError(
             f"No checkpoint state found for thread '{thread_id}' (job '{job_id}')."
         )
-    res = compiled_graph.invoke(Command(resume=dict(reviewer_decision)), run_config)
+
+    # Strip any raw upload binary payloads or non-serializable objects before writing resume command to checkpoint
+    resume_payload = dict(reviewer_decision)
+    updated_docs_raw = resume_payload.get("updated_documents")
+    if isinstance(updated_docs_raw, list):
+        sanitized_docs: list[dict[str, Any]] = []
+        for item in updated_docs_raw:
+            if not isinstance(item, Mapping):
+                continue
+            cleaned_doc = dict(item)
+            raw_bytes = cleaned_doc.pop("file_bytes", None)
+            did = str(cleaned_doc.get("document_id") or "")
+            if raw_bytes is not None and did:
+                svc.vault.put(job_id=job_id, document_id=did, file_bytes=raw_bytes)
+                cleaned_doc["file_size_bytes"] = len(raw_bytes)
+            pre_ocr = cleaned_doc.pop("pre_supplied_ocr", None)
+            if pre_ocr is not None and did:
+                svc.pre_supplied_ocr_by_id[did] = pre_ocr
+            pre_clf = cleaned_doc.pop("pre_supplied_classification", None)
+            if pre_clf is not None and did:
+                svc.pre_supplied_clf_by_id[did] = pre_clf
+            ext_fields = cleaned_doc.pop("extracted_fields", None)
+            if ext_fields and did:
+                svc.pre_supplied_fields_by_id[did] = list(ext_fields)
+            sanitized_docs.append(cleaned_doc)
+        resume_payload["updated_documents"] = sanitized_docs
+
+    res = compiled_graph.invoke(Command(resume=resume_payload), run_config)
     return _extract_result_from_snapshot(compiled_graph, run_config, res)
 
 

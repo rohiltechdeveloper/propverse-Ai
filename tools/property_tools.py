@@ -1,8 +1,8 @@
-"""Property lookup tool (local/memory adapter; never claims live DLD connection)."""
+"""Property lookup and authorized publication tools."""
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,10 +31,39 @@ class PropertyLookupOutput(BaseModel):
     )
 
 
+class PropertyPublicationInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    property_id: int = Field(..., ge=1)
+    verification_id: str = Field(..., min_length=1, max_length=128)
+    job_id: str = Field(..., min_length=1, max_length=128)
+    publication_decision: Literal["auto_publish"] = "auto_publish"
+    risk_level: str = Field(..., min_length=1, max_length=32)
+    risk_score: float = Field(..., ge=0.0, le=100.0)
+    actor_user_id: Optional[int] = Field(default=None, ge=1)
+    reason_summary: str = Field(..., min_length=1, max_length=600)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class PropertyPublicationOutput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    property_id: int
+    published: bool = False
+    verified_db_state: bool = False
+    status: Literal["published", "already_published", "skipped", "failed"] = "skipped"
+    duplicate_prevented: bool = False
+    mock_adapter: bool = True
+    audit_note: str = ""
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
 def register_property_tools(
     registry: AllowlistedToolRegistry,
     *,
     memory_store: Optional[Any] = None,
+    publication_executor: Optional[Callable[[PropertyPublicationInput, ToolCallContext], Any]] = None,
 ) -> None:
     def _lookup(inp: PropertyLookupInput, ctx: ToolCallContext) -> PropertyLookupOutput:
         if memory_store is None:
@@ -64,6 +93,24 @@ def register_property_tools(
             government_verified=False,
         )
 
+    def _publish(inp: PropertyPublicationInput, ctx: ToolCallContext) -> PropertyPublicationOutput:
+        if publication_executor is None:
+            return PropertyPublicationOutput(
+                property_id=inp.property_id,
+                published=False,
+                verified_db_state=False,
+                status="skipped",
+                mock_adapter=True,
+                audit_note=(
+                    "No backend publication executor configured; property remains unpublished "
+                    "pending authorized backend commit."
+                ),
+            )
+        raw = publication_executor(inp, ctx)
+        if isinstance(raw, PropertyPublicationOutput):
+            return raw
+        return PropertyPublicationOutput.model_validate(raw)
+
     registry.register_tool(
         name="property_lookup",
         input_model=PropertyLookupInput,
@@ -71,4 +118,12 @@ def register_property_tools(
         allowed_roles=frozenset({"ai_orchestrator", "reviewer", "backend_service"}),
         handler=_lookup,
         is_mock_adapter=True,
+    )
+    registry.register_tool(
+        name="property_publication",
+        input_model=PropertyPublicationInput,
+        output_model=PropertyPublicationOutput,
+        allowed_roles=frozenset({"ai_orchestrator", "reviewer", "backend_service"}),
+        handler=_publish,
+        is_mock_adapter=publication_executor is None,
     )

@@ -65,3 +65,19 @@ def route_after_action_execution(
     ):
         return "human_review"
     return "final_report"
+
+
+def route_after_human_review(
+    state: DocumentVerificationState,
+) -> Literal["retrieve_property_memory", "evaluate_publication_decision"]:
+    if state.get("resubmit_requested"):
+        return "retrieve_property_memory"
+    return "evaluate_publication_decision"
+
+
+def route_after_publication_decision(
+    state: DocumentVerificationState,
+) -> Literal["auto_publish_property", "risk_summary"]:
+    if state.get("publication_decision") == "auto_publish":
+        return "auto_publish_property"
+    return "risk_summary"

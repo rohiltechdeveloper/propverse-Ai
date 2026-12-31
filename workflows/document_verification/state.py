@@ -99,10 +99,14 @@ class HumanReviewDecisionInput(BaseModel):
         "request_more_documents",
         "request_manual_verification",
         "dismiss_finding",
+        "resubmit_documents",
     ]
     reviewer_id: str = Field(..., min_length=1, max_length=128)
     decision_notes: str = Field(default="", max_length=1000)
     finding_ids: list[str] = Field(default_factory=list, max_length=100)
+    updated_property_context: Optional[dict[str, Any]] = None
+    updated_publication_prerequisites: Optional[dict[str, Any]] = None
+    updated_documents: Optional[list[dict[str, Any]]] = None
 
 
 class FinalVerificationReport(BaseModel):
@@ -130,6 +134,11 @@ class FinalVerificationReport(BaseModel):
     tool_execution_results: list[dict[str, Any]] = Field(default_factory=list)
     human_review_status: str = "not_required"
     reviewer_decisions: list[dict[str, Any]] = Field(default_factory=list)
+    publication_decision: str = "not_evaluated"
+    publication_status: str = "unpublished"
+    is_published: bool = False
+    publication_evidence: Optional[dict[str, Any]] = None
+    risk_summary: Optional[dict[str, Any]] = None
     errors: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[dict[str, Any]] = Field(default_factory=list)
     started_at: str
@@ -154,6 +163,11 @@ class WorkflowRunResult(BaseModel):
     interrupt_payload: Optional[dict[str, Any]] = None
     selected_action: Optional[str] = None
     decision_result: Optional[dict[str, Any]] = None
+    publication_decision: str = "not_evaluated"
+    publication_status: str = "unpublished"
+    is_published: bool = False
+    publication_evidence: Optional[dict[str, Any]] = None
+    risk_summary: Optional[dict[str, Any]] = None
     final_report: Optional[FinalVerificationReport] = None
     errors: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[dict[str, Any]] = Field(default_factory=list)
@@ -169,6 +183,7 @@ class DocumentVerificationState(TypedDict, total=False):
     evaluation_date: str
     property_reference: Optional[str]
     property_context: dict[str, Any]
+    property_publication_prerequisites: Optional[dict[str, Any]]
     document_metadata: list[dict[str, Any]]
     classification_results: Annotated[list[dict[str, Any]], _merge_by_doc_id]
     ocr_results: Annotated[list[dict[str, Any]], _merge_by_doc_id]
@@ -178,6 +193,11 @@ class DocumentVerificationState(TypedDict, total=False):
     property_memory: Optional[dict[str, Any]]
     decision_result: Optional[dict[str, Any]]
     selected_action: Optional[str]
+    publication_decision: Optional[str]
+    publication_status: Optional[str]
+    publication_evidence: Optional[dict[str, Any]]
+    risk_summary: Optional[dict[str, Any]]
+    resubmit_requested: Optional[bool]
     action_results: Annotated[list[dict[str, Any]], _append_dicts]
     human_review_items: list[dict[str, Any]]
     reviewer_decisions: Annotated[list[dict[str, Any]], _append_dicts]

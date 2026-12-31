@@ -25,6 +25,10 @@ from workflows.document_verification.graph import (
     run_document_verification_workflow_sync,
 )
 from workflows.document_verification.nodes import WorkflowRuntimeServices
+from workflows.document_verification.publication_decision import (
+    PublicationEvaluationResult,
+    evaluate_publication_decision,
+)
 from workflows.document_verification.report_builder import build_final_verification_report
 from workflows.document_verification.state import (
     DocumentVerificationState,
@@ -42,7 +46,9 @@ __all__ = [
     "HumanReviewDecisionInput",
     "HumanReviewValidationError",
     "JobRegistry",
+    "PublicationEvaluationResult",
     "RetryPolicyConfig",
+    "evaluate_publication_decision",
     "TransientDocumentVault",
     "WorkflowOrchestrationError",
     "WorkflowRecoveryError",

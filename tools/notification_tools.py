@@ -69,7 +69,7 @@ def register_notification_tools(
         name="notification_dispatch",
         input_model=NotificationDispatchInput,
         output_model=NotificationDispatchOutput,
-        allowed_roles=frozenset({"ai_orchestrator", "reviewer"}),
+        allowed_roles=frozenset({"ai_orchestrator", "reviewer", "backend_service"}),
         handler=_dispatch,
         is_mock_adapter=True,
     )

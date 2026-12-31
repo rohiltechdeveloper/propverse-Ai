@@ -40,6 +40,25 @@ class PortalManagerRegisterIn(BaseModel):
     city: Optional[str] = Field(default="Dubai, UAE", max_length=100)
 
 
+class PortalBrokerRegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+    agency_name: Optional[str] = Field(default=None, max_length=160)
+    license_number: Optional[str] = Field(default=None, max_length=80)
+    specialization: Optional[str] = Field(default=None, max_length=200)
+    city: Optional[str] = Field(default="Dubai, UAE", max_length=100)
+
+
+class PortalUserRegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+    city: Optional[str] = Field(default="Dubai, UAE", max_length=100)
+
+
 class PortalProfileUpdateIn(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     phone: Optional[str] = Field(default=None, max_length=30)

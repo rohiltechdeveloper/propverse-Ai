@@ -886,3 +886,211 @@ class PropertyVerificationRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
 
+
+# ---------------------------------------------------------------------------
+# Marketplace, Broker & User (Buyer / Tenant) Models — Migration 013
+# ---------------------------------------------------------------------------
+
+class Broker(Base):
+    """Dedicated role table for `broker` users (sales & leasing)."""
+
+    __tablename__ = "brokers"
+
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(150), unique=True, index=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    agency_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    license_number: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    specialization: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    city: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class PropertyListing(Base):
+    """Published sale / rental listing owned by a Property Owner."""
+
+    __tablename__ = "property_listings"
+    __table_args__ = (
+        Index("ix_listing_status_purpose", "status", "purpose"),
+        Index("ix_listing_owner_status", "owner_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    unit_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("units.id", ondelete="SET NULL"), nullable=True
+    )
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    purpose: Mapped[str] = mapped_column(String(20), default="rent")  # sale | rent | both
+    status: Mapped[str] = mapped_column(String(24), default="draft")  # draft | active | paused | under_offer | closed
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    asking_price: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    security_terms: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    currency: Mapped[str] = mapped_column(String(10), default="AED")
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class BrokerAssignment(Base):
+    """Immutable historical record of Owner -> Broker mandates per property/listing."""
+
+    __tablename__ = "broker_assignments"
+    __table_args__ = (
+        Index("ix_broker_asg_broker_status", "broker_id", "status"),
+        Index("ix_broker_asg_property_status", "property_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    listing_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="SET NULL"), nullable=True
+    )
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    broker_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default="invited")  # invited | active | declined | ended | removed
+    mandate_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    assigned_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    responded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    end_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+
+class SavedProperty(Base):
+    """User (Buyer / Tenant) bookmarked listings."""
+
+    __tablename__ = "saved_properties"
+    __table_args__ = (
+        UniqueConstraint("user_id", "listing_id", name="uq_saved_user_listing"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    listing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class PropertyEnquiry(Base):
+    """Buyer / Tenant enquiries & viewing requests on a listing."""
+
+    __tablename__ = "property_enquiries"
+    __table_args__ = (
+        Index("ix_enquiry_owner_status", "owner_id", "status"),
+        Index("ix_enquiry_broker_status", "broker_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="CASCADE"), index=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    enquiry_type: Mapped[str] = mapped_column(String(24), default="info")  # info | viewing | availability
+    message: Mapped[str] = mapped_column(Text)
+    preferred_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="new")  # new | contacted | scheduled | closed
+    response_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
+class PropertyOffer(Base):
+    """Offers submitted by a Buyer / Tenant (or assisted by an assigned Broker) on a listing."""
+
+    __tablename__ = "property_offers"
+    __table_args__ = (
+        Index("ix_offer_owner_status", "owner_id", "status"),
+        Index("ix_offer_buyer_status", "buyer_user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    listing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="CASCADE"), index=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    buyer_user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    offer_amount: Mapped[float] = mapped_column(Numeric(14, 2))
+    counter_amount: Mapped[Optional[float]] = mapped_column(Numeric(14, 2), nullable=True)
+    message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    owner_comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending")  # pending | countered | accepted | rejected | withdrawn
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class Deal(Base):
+    """Deal created automatically when a Property Owner accepts a PropertyOffer."""
+
+    __tablename__ = "deals"
+    __table_args__ = (
+        Index("ix_deal_owner_status", "owner_id", "status"),
+        Index("ix_deal_buyer_status", "buyer_user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    offer_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_offers.id", ondelete="CASCADE"), unique=True
+    )
+    listing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="CASCADE"), index=True
+    )
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    buyer_user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    deal_type: Mapped[str] = mapped_column(String(20), default="rent")  # sale | rent
+    agreed_amount: Mapped[float] = mapped_column(Numeric(14, 2))
+    status: Mapped[str] = mapped_column(String(24), default="initiated")  # initiated | documents_pending | completed | cancelled
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+

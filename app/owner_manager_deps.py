@@ -31,6 +31,7 @@ from app.models import (
     User,
 )
 from app.owner_manager_models import (
+    Broker,
     ManagerAssignment,
     Notification,
     NotificationPreference,
@@ -55,12 +56,15 @@ LEGACY_TO_CANONICAL_ROLE: Dict[str, str] = {
     Role.super_admin.value: "super_admin",
     Role.admin.value: "super_admin",
     Role.agent.value: "agent",
+    Role.broker.value: "broker",
 }
 
 CANONICAL_TO_LEGACY_ROLE: Dict[str, Role] = {
     "property_owner": Role.owner,
     "property_manager": Role.manager,
     "tenant": Role.tenant,
+    "user": Role.tenant,
+    "broker": Role.broker,
     "technician": Role.service_provider,
     "super_admin": Role.super_admin,
 }
@@ -180,6 +184,20 @@ def sync_role_table(db: Session, user: User) -> None:
             row.certification_id = profile.rera_id
             row.specialization = profile.specialization
             row.certifications = profile.certifications
+    elif role_val == "broker":
+        row = db.get(Broker, user.id)
+        if not row:
+            row = Broker(user_id=user.id, name=user.name, email=user.email)
+            db.add(row)
+        row.name = user.name
+        row.email = user.email
+        row.phone = user.phone
+        row.is_active = bool(user.is_active)
+        if profile:
+            row.agency_name = profile.company_name
+            row.license_number = profile.rera_id
+            row.specialization = profile.specialization
+            row.city = profile.city
             row.managed_years = profile.managed_years
             row.bio = profile.bio
             row.city = profile.city

@@ -6,6 +6,7 @@ from app import models, pro_models, owner_manager_models  # noqa: F401  (registe
 from app.routers import (
     auth,
     discovery,
+    marketplace,
     properties,
     portal_auth,
     owner_portal,
@@ -46,6 +47,7 @@ if settings.ENABLE_AI_ROUTER:
 app.include_router(portal_auth.router)
 app.include_router(owner_portal.router)
 app.include_router(manager_portal.router)
+app.include_router(marketplace.router)
 app.include_router(passport_reports.router)
 app.include_router(photo_ai.router)
 app.include_router(push.router)

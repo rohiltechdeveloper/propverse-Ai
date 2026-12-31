@@ -26,11 +26,13 @@ from app.owner_manager_deps import (
 from app.owner_manager_models import RevokedToken
 from app.schemas_portal import (
     OwnerThresholdUpdateIn,
+    PortalBrokerRegisterIn,
     PortalLoginIn,
     PortalManagerRegisterIn,
     PortalOwnerRegisterIn,
     PortalPasswordChangeIn,
     PortalProfileUpdateIn,
+    PortalUserRegisterIn,
 )
 from app.security import hash_password, verify_password
 
@@ -94,6 +96,75 @@ def portal_register_manager(data: PortalManagerRegisterIn, db: Session = Depends
     profile.company_name = (data.company_name or "").strip() or None
     profile.rera_id = (data.rera_id or "").strip() or None
     profile.specialization = (data.specialization or "").strip() or None
+    profile.city = (data.city or "Dubai, UAE").strip() or "Dubai, UAE"
+    get_or_create_notification_prefs(db, user.id)
+    sync_role_table(db, user)
+
+    db.commit()
+    db.refresh(user)
+    token = create_portal_token(user.id, user.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": serialize_portal_user(db, user),
+    }
+
+
+@router.post("/register-broker", status_code=201)
+def portal_register_broker(data: PortalBrokerRegisterIn, db: Session = Depends(get_db)):
+    """Self-service registration strictly creating `broker` accounts."""
+    email = data.email.lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(409, "An account with this email is already registered")
+
+    user = User(
+        name=data.name.strip(),
+        email=email,
+        phone=(data.phone or "").strip() or None,
+        password_hash=hash_password(data.password),
+        role=Role.broker,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    profile = get_or_create_portal_profile(db, user.id)
+    profile.company_name = (data.agency_name or "").strip() or None
+    profile.rera_id = (data.license_number or "").strip() or None
+    profile.specialization = (data.specialization or "").strip() or None
+    profile.city = (data.city or "Dubai, UAE").strip() or "Dubai, UAE"
+    get_or_create_notification_prefs(db, user.id)
+    sync_role_table(db, user)
+
+    db.commit()
+    db.refresh(user)
+    token = create_portal_token(user.id, user.role)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": serialize_portal_user(db, user),
+    }
+
+
+@router.post("/register-user", status_code=201)
+def portal_register_user(data: PortalUserRegisterIn, db: Session = Depends(get_db)):
+    """Self-service registration for unified Buyer / Tenant `user` (maps to `Role.tenant`)."""
+    email = data.email.lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(409, "An account with this email is already registered")
+
+    user = User(
+        name=data.name.strip(),
+        email=email,
+        phone=(data.phone or "").strip() or None,
+        password_hash=hash_password(data.password),
+        role=Role.tenant,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    profile = get_or_create_portal_profile(db, user.id)
     profile.city = (data.city or "Dubai, UAE").strip() or "Dubai, UAE"
     get_or_create_notification_prefs(db, user.id)
     sync_role_table(db, user)

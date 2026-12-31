@@ -11,8 +11,9 @@ class Role(str, enum.Enum):
     admin = "admin"
     manager = "manager"
     owner = "owner"
-    tenant = "tenant"          # customer in the mobile app
+    tenant = "tenant"          # buyer / tenant user
     agent = "agent"
+    broker = "broker"
     service_provider = "service_provider"
 
 

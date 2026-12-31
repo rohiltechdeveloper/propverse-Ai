@@ -1,0 +1,11 @@
+{
+  "name": "PROPVERSE AI — Broker App",
+  "short_name": "PropVerse Broker",
+  "description": "Sales & rental listings, client leads, enquiries, and deal pipeline.",
+  "start_url": "/broker/dashboard",
+  "display": "standalone",
+  "background_color": "#FBF9FC",
+  "theme_color": "#0F2442",
+  "orientation": "portrait-primary",
+  "icons": []
+}

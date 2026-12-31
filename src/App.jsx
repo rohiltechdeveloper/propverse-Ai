@@ -22,8 +22,23 @@ const DashboardPage = lazy(() =>
 const PropertiesPage = lazy(() =>
   import('./pages/properties/PropertiesPage').then((m) => ({ default: m.PropertiesPage }))
 );
+const AddPropertyPage = lazy(() =>
+  import('./pages/properties/AddPropertyPage').then((m) => ({ default: m.AddPropertyPage }))
+);
 const PropertyDetailPage = lazy(() =>
   import('./pages/properties/PropertyDetailPage').then((m) => ({ default: m.PropertyDetailPage }))
+);
+const ListingsPage = lazy(() =>
+  import('./pages/listings/ListingsPage').then((m) => ({ default: m.ListingsPage }))
+);
+const EnquiriesOffersPage = lazy(() =>
+  import('./pages/enquiries/EnquiriesOffersPage').then((m) => ({ default: m.EnquiriesOffersPage }))
+);
+const BrokersPage = lazy(() =>
+  import('./pages/brokers/BrokersPage').then((m) => ({ default: m.BrokersPage }))
+);
+const RolePlaceholderPage = lazy(() =>
+  import('./pages/auth/RolePlaceholderPage').then((m) => ({ default: m.RolePlaceholderPage }))
 );
 const ComplaintsPage = lazy(() =>
   import('./pages/complaints/ComplaintsPage').then((m) => ({ default: m.ComplaintsPage }))
@@ -90,7 +105,11 @@ export function App() {
                 <Route index element={<Navigate to="/owner/dashboard" replace />} />
                 <Route path="dashboard" element={<DashboardPage />} />
                 <Route path="properties" element={<PropertiesPage />} />
+                <Route path="properties/new" element={<AddPropertyPage />} />
                 <Route path="properties/:propertyId" element={<PropertyDetailPage />} />
+                <Route path="listings" element={<ListingsPage />} />
+                <Route path="enquiries" element={<EnquiriesOffersPage />} />
+                <Route path="brokers" element={<BrokersPage />} />
                 <Route path="managers" element={<ManagersPage />} />
                 <Route path="complaints" element={<ComplaintsPage />} />
                 <Route path="complaints/:complaintId" element={<ComplaintDetailPage />} />
@@ -104,6 +123,44 @@ export function App() {
                 <Route path="settings" element={<SettingsPage />} />
               </Route>
             </Route>
+
+            {/* Unified 5-Role Dashboard Routes (No Super Admin) */}
+            <Route
+              path="/manager/dashboard"
+              element={
+                <RolePlaceholderPage
+                  roleLabel="Property Manager"
+                  description="Property Manager operations are ready to merge into this unified app once the Owner Panel Stitch design is approved."
+                />
+              }
+            />
+            <Route
+              path="/broker/dashboard"
+              element={
+                <RolePlaceholderPage
+                  roleLabel="Broker"
+                  description="Broker portal now runs standalone at d:\Propverse AI\broker-portal (port 5175) during local development."
+                />
+              }
+            />
+            <Route
+              path="/user/dashboard"
+              element={
+                <RolePlaceholderPage
+                  roleLabel="User (Buyer / Tenant)"
+                  description="Unified Buyer & Tenant experience connecting marketplace browsing with maintenance complaint tracking."
+                />
+              }
+            />
+            <Route
+              path="/technician/dashboard"
+              element={
+                <RolePlaceholderPage
+                  roleLabel="Technician"
+                  description="Technician job dispatch, progress updates, and repair verification evidence uploads."
+                />
+              }
+            />
 
             <Route path="*" element={<NotFoundPage />} />
           </Routes>

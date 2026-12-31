@@ -1,39 +1,131 @@
-// Property Owner Web Application strictly permits ONLY the 'property_owner' role.
-// 'property_manager', 'tenant', 'technician', and optional 'super_admin' are separate roles.
+// Unified 5-Role Architecture (NO Super Admin).
 export const OWNER_ALLOWED_ROLES = ['property_owner'];
 
 export const ALL_SYSTEM_ROLES = {
   property_owner: {
     key: 'property_owner',
     label: 'Property Owner',
-    portal: 'Property Owner Web Portal',
+    portal: 'Property Owner Workspace',
+    route: '/owner/dashboard',
     allowed: true,
   },
   property_manager: {
     key: 'property_manager',
     label: 'Property Manager',
-    portal: 'Property Manager Operations Panel',
+    portal: 'Property Manager Operations',
+    route: '/manager/dashboard',
     allowed: false,
   },
-  tenant: {
-    key: 'tenant',
-    label: 'Tenant',
-    portal: 'Tenant Mobile App',
+  broker: {
+    key: 'broker',
+    label: 'Broker',
+    portal: 'Broker Listings & Deals',
+    route: '/broker/dashboard',
+    allowed: false,
+  },
+  user: {
+    key: 'user',
+    label: 'User (Buyer / Tenant)',
+    portal: 'Buyer & Tenant App',
+    route: '/user/dashboard',
     allowed: false,
   },
   technician: {
     key: 'technician',
     label: 'Technician',
-    portal: 'Technician Mobile App',
-    allowed: false,
-  },
-  super_admin: {
-    key: 'super_admin',
-    label: 'Super Admin',
-    portal: 'Super Admin Platform Panel',
+    portal: 'Technician Job App',
+    route: '/technician/dashboard',
     allowed: false,
   },
 };
+
+export const LEGAL_VERIFICATION_STATUSES = {
+  not_uploaded: { key: 'not_uploaded', label: 'Not Uploaded', className: 'bg-slate-100 text-slate-600 border-slate-200' },
+  uploaded: { key: 'uploaded', label: 'Uploaded', className: 'bg-blue-50 text-blue-700 border-blue-200' },
+  processing: { key: 'processing', label: 'Processing', className: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+  verified_ai_passed: { key: 'verified_ai_passed', label: 'Verified — AI checks passed', className: 'bg-emerald-50 text-[#006C4A] border-emerald-200' },
+  needs_attention: { key: 'needs_attention', label: 'Needs Attention', className: 'bg-amber-50 text-amber-800 border-amber-200' },
+  manual_legal_review_required: { key: 'manual_legal_review_required', label: 'Manual Legal Review Required', className: 'bg-orange-50 text-orange-800 border-orange-200' },
+  rejected: { key: 'rejected', label: 'Rejected', className: 'bg-red-50 text-[#DC2626] border-red-200' },
+};
+
+export const LEGAL_DOCUMENT_GROUPS = [
+  {
+    key: 'owner_identity',
+    title: 'Owner Identity',
+    docs: [
+      { key: 'pan_card', label: 'PAN Card', required: true },
+      { key: 'aadhaar_id', label: 'Aadhaar / Valid Govt ID', required: true },
+      { key: 'address_proof', label: 'Address Proof', required: true },
+    ],
+  },
+  {
+    key: 'property_ownership',
+    title: 'Property Ownership',
+    docs: [
+      { key: 'sale_deed', label: 'Sale Deed / Registered Title Deed', required: true },
+      { key: 'parent_deed', label: 'Parent Deed', required: true },
+      { key: 'encumbrance_certificate', label: 'Encumbrance Certificate (EC)', required: true },
+      { key: 'patta', label: 'Patta', required: true },
+      { key: 'chitta_adangal', label: 'Chitta / Adangal', required: false },
+      { key: 'fmb_sketch', label: 'FMB Sketch', required: false },
+      { key: 'property_tax_receipt', label: 'Property Tax Receipt', required: true },
+      { key: 'previous_ownership_docs', label: 'Previous Ownership Documents', required: false },
+    ],
+  },
+  {
+    key: 'building',
+    title: 'Building Approvals',
+    docs: [
+      { key: 'approved_building_plan', label: 'Approved Building Plan', required: true },
+      { key: 'building_approval', label: 'Building Approval', required: true },
+      { key: 'completion_certificate', label: 'Completion Certificate', required: false },
+      { key: 'occupancy_certificate', label: 'Occupancy Certificate', required: false },
+      { key: 'property_tax_assessment', label: 'Property Tax Assessment', required: false },
+    ],
+  },
+  {
+    key: 'commercial_institutional',
+    title: 'Commercial / Institutional',
+    categories: ['Commercial', 'Institutional'],
+    docs: [
+      { key: 'land_use_approval', label: 'Land-Use Approval', required: true },
+      { key: 'fire_safety_certificate', label: 'Fire Safety Certificate', required: true },
+      { key: 'trade_operating_licence', label: 'Trade / Operating Licence', required: true },
+      { key: 'institutional_approval', label: 'School / College / Hospital Approval', required: false },
+    ],
+  },
+  {
+    key: 'special_cases',
+    title: 'Special Ownership Cases',
+    docs: [
+      { key: 'joint_ownership_docs', label: 'Joint Ownership Documents', ownershipTypes: ['joint'] },
+      { key: 'inheritance_docs', label: 'Inheritance / Legal Heir Documents', ownershipTypes: ['inherited'] },
+      { key: 'power_of_attorney', label: 'Power of Attorney (POA)', ownershipTypes: ['poa'] },
+      { key: 'company_ownership_docs', label: 'Company Ownership Documents', ownershipTypes: ['company'] },
+      { key: 'mortgage_release_noc', label: 'Mortgage Release / Lender NOC', requiresMortgage: true },
+    ],
+  },
+];
+
+export function getRequiredLegalChecklist({
+  category = 'Residential',
+  ownershipType = 'sole',
+  hasMortgage = false,
+} = {}) {
+  return LEGAL_DOCUMENT_GROUPS.map((group) => {
+    if (group.categories && !group.categories.includes(category)) {
+      return null;
+    }
+    const docs = group.docs.filter((d) => {
+      if (d.ownershipTypes && !d.ownershipTypes.includes(ownershipType)) return false;
+      if (d.requiresMortgage && !hasMortgage) return false;
+      return true;
+    });
+    if (!docs.length) return null;
+    return { ...group, docs };
+  }).filter(Boolean);
+}
 
 export const MANAGER_ASSIGNMENT_STATUSES = {
   active: { key: 'active', label: 'Active', tone: 'success' },
@@ -70,11 +162,11 @@ export const TIER_CONFIG = {
     shortLabel: 'Tier 3',
     label: 'Tier 3 — Routine',
     levelName: 'Routine',
-    color: '#16A34A',
+    color: '#059669',
     bgClass: 'bg-[#F0FDF4]',
-    textClass: 'text-[#15803D]',
+    textClass: 'text-[#006C4A]',
     borderClass: 'border-[#BBF7D0]',
-    dotClass: 'bg-[#16A34A]',
+    dotClass: 'bg-[#059669]',
   },
 };
 
@@ -142,6 +234,7 @@ export const PROPERTY_TYPES = [
   'Luxury Villa',
   'Commercial Suites',
   'Townhouse Community',
+  'Institutional Building',
 ];
 
 export const RISK_LEVELS = {
@@ -151,15 +244,19 @@ export const RISK_LEVELS = {
 };
 
 export const OWNER_NAV_ITEMS = [
-  { key: 'dashboard', label: 'Owner Dashboard', path: '/owner/dashboard', icon: 'LayoutDashboard' },
+  { key: 'dashboard', label: 'Dashboard', path: '/owner/dashboard', icon: 'LayoutDashboard' },
   { key: 'properties', label: 'My Properties', path: '/owner/properties', icon: 'Building2' },
-  { key: 'managers', label: 'Property Managers', path: '/owner/managers', icon: 'UserCog' },
-  { key: 'complaints', label: 'Maintenance & Complaints', path: '/owner/complaints', icon: 'MessageSquareWarning' },
-  { key: 'insights', label: 'AI Insights', path: '/owner/ai-insights', icon: 'Sparkles' },
-  { key: 'repairs', label: 'Repairs & Status', path: '/owner/repairs', icon: 'Wrench' },
+  { key: 'add-property', label: 'Add Property', path: '/owner/properties/new', icon: 'PlusCircle' },
+  { key: 'listings', label: 'Property Listings', path: '/owner/listings', icon: 'Tag' },
+  { key: 'enquiries', label: 'Enquiries & Offers', path: '/owner/enquiries', icon: 'Handshake' },
+  { key: 'brokers', label: 'Broker Management', path: '/owner/brokers', icon: 'Briefcase' },
+  { key: 'managers', label: 'Manager Management', path: '/owner/managers', icon: 'UserCog' },
+  { key: 'complaints', label: 'Maintenance Overview', path: '/owner/complaints', icon: 'MessageSquareWarning' },
   { key: 'approvals', label: 'Approvals', path: '/owner/approvals', icon: 'CheckSquare' },
   { key: 'passport', label: 'Property Passport', path: '/owner/property-passport', icon: 'FileBadge2' },
+  { key: 'insights', label: 'AI Insights', path: '/owner/ai-insights', icon: 'Sparkles' },
+  { key: 'repairs', label: 'Repairs & Status', path: '/owner/repairs', icon: 'Wrench' },
   { key: 'reports', label: 'Reports & Analytics', path: '/owner/reports', icon: 'BarChart3' },
   { key: 'notifications', label: 'Notifications', path: '/owner/notifications', icon: 'Bell' },
-  { key: 'settings', label: 'Settings & Profile', path: '/owner/settings', icon: 'Settings' },
+  { key: 'settings', label: 'Settings', path: '/owner/settings', icon: 'Settings' },
 ];

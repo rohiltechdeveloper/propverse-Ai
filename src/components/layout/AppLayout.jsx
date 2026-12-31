@@ -7,6 +7,7 @@ import { complaintService } from '../../services/complaintService';
 import { propertyService } from '../../services/propertyService';
 import { repairService } from '../../services/repairService';
 import { reportService } from '../../services/reportService';
+import { MobileBottomNav } from './MobileBottomNav';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 
@@ -116,7 +117,7 @@ export function AppLayout() {
   };
 
   return (
-    <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A]">
+    <div className="flex min-h-screen bg-[#FBF9FC] text-[#0F172A]">
       <Sidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -138,12 +139,14 @@ export function AppLayout() {
           searchIndex={searchIndex}
         />
 
-        <main className="flex-1 px-4 py-6 sm:px-6">
+        <main className="flex-1 px-4 py-5 pb-24 sm:px-6 lg:pb-8">
           <div className="mx-auto max-w-7xl">
             <Outlet context={{ refreshShellMetadata: loadShellMetadata }} />
           </div>
         </main>
       </div>
+
+      <MobileBottomNav onOpenMore={() => setMobileMenuOpen(true)} />
     </div>
   );
 }

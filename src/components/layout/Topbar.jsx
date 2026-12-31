@@ -5,6 +5,16 @@ import { NotificationDropdown } from './NotificationDropdown';
 import { UserProfileMenu } from './UserProfileMenu';
 
 function resolveRouteMeta(pathname) {
+  if (pathname === '/owner/properties/new') {
+    return {
+      title: 'Add Property',
+      crumbs: [
+        { label: 'Owner Portal', to: '/owner/dashboard' },
+        { label: 'My Properties', to: '/owner/properties' },
+        { label: 'Add Property' },
+      ],
+    };
+  }
   if (pathname.startsWith('/owner/properties/')) {
     const id = pathname.split('/')[3];
     return {
@@ -42,6 +52,10 @@ function resolveRouteMeta(pathname) {
   const staticMap = {
     '/owner/dashboard': 'Owner Dashboard',
     '/owner/properties': 'My Properties',
+    '/owner/properties/new': 'Add Property',
+    '/owner/listings': 'Property Listings',
+    '/owner/enquiries': 'Enquiries & Offers',
+    '/owner/brokers': 'Broker Management',
     '/owner/managers': 'Property Manager Management',
     '/owner/complaints': 'Maintenance & Complaint Monitoring',
     '/owner/ai-insights': 'AI Maintenance Insights',

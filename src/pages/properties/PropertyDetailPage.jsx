@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Building2,
   FileBadge2,
+  FileCheck2,
   FileText,
   HardDrive,
   History,
@@ -22,6 +23,7 @@ import { LoadingSkeleton } from '../../components/common/LoadingSkeleton';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { TierBadge } from '../../components/common/TierBadge';
 import { CreateTenantModal } from '../../components/properties/CreateTenantModal';
+import { LegalVerificationPanel } from '../../components/properties/LegalVerificationPanel';
 import { useAsyncData } from '../../hooks/useAsyncData';
 import { propertyService } from '../../services/propertyService';
 import { formatCurrency, formatDate } from '../../utils/formatters';
@@ -33,6 +35,7 @@ const TABS = [
   { key: 'assets', label: 'Assets', icon: HardDrive },
   { key: 'history', label: 'Maintenance History', icon: History },
   { key: 'documents', label: 'Documents', icon: FileText },
+  { key: 'legal', label: 'Legal Verification', icon: FileCheck2 },
 ];
 
 export function PropertyDetailPage() {
@@ -547,6 +550,7 @@ export function PropertyDetailPage() {
             )}
           </div>
         )}
+        {activeTab === 'legal' && <LegalVerificationPanel property={property} />}
       </div>
 
       {editOpen && editValues && (

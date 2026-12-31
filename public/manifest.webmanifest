@@ -1,0 +1,11 @@
+{
+  "name": "PROPVERSE AI — Property Owner App",
+  "short_name": "PropVerse AI",
+  "description": "AI-powered real estate marketplace and property operations platform.",
+  "start_url": "/owner/dashboard",
+  "display": "standalone",
+  "background_color": "#FBF9FC",
+  "theme_color": "#0F2442",
+  "orientation": "portrait-primary",
+  "icons": []
+}

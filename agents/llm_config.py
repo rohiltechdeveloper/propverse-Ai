@@ -114,9 +114,19 @@ def _build_json_mode_fallback_messages(
         f"Return ONLY a valid JSON object matching `{schema_cls.__name__}`. "
         f"Required keys: {json.dumps(required_fields)}. "
         f"Allowed keys: {json.dumps(schema_props)}. "
-        "For any unmentioned optional details, set null; for unmentioned lists, set []. Never invent facts."
+        "For unmentioned scalar fields set null, for unmentioned lists set [], and for unmentioned dict/object fields set {}. Never invent facts."
     )
     return [*list(messages), HumanMessage(content=instruction)]
+
+
+def _should_fallback_to_json_mode(exc: Exception) -> bool:
+    if is_groq_json_validate_failed_error(exc):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    msg = str(exc)
+    if (status_code == 400 or "Error code: 400" in msg) and "invalid JSON schema" in msg:
+        return True
+    return False
 
 
 def invoke_structured_with_json_mode_fallback(
@@ -126,16 +136,16 @@ def invoke_structured_with_json_mode_fallback(
     *,
     logger: logging.Logger | None = None,
 ) -> Any:
-    """Invoke primary structured output; retry once with `json_mode` strictly on Groq `json_validate_failed`."""
+    """Invoke primary structured output; retry once with `json_mode` strictly on Groq schema/validation 400 errors."""
     structured_llm = client.with_structured_output(schema_cls)
     try:
         return structured_llm.invoke(messages)
     except Exception as primary_exc:
-        if not is_groq_json_validate_failed_error(primary_exc):
+        if not _should_fallback_to_json_mode(primary_exc):
             raise
         if logger is not None:
             logger.warning(
-                "Groq json_validate_failed for %s; running single json_mode fallback.",
+                "Groq structured-output 400 for %s; running single json_mode fallback.",
                 schema_cls.__name__,
             )
         fallback_messages = _build_json_mode_fallback_messages(messages, schema_cls)

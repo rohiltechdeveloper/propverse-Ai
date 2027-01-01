@@ -33,7 +33,7 @@ SET ma.`status` = 'ended',
 -- Step 2: Add generated nullable lock column and unique index.
 ALTER TABLE `manager_assignments`
   ADD COLUMN `active_property_lock` INT
-    GENERATED ALWAYS AS (CASE WHEN `status` = 'active' THEN `property_id` ELSE NULL END) STORED
+    GENERATED ALWAYS AS (CASE WHEN `status` = 'active' THEN `property_id` ELSE NULL END) VIRTUAL
     AFTER `status`,
   ADD UNIQUE KEY `uq_mgr_assign_one_active_per_property` (`active_property_lock`);
 

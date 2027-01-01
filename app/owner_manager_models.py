@@ -1094,3 +1094,383 @@ class Deal(Base):
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
+# ---------------------------------------------------------------------------
+# Broker Automation Foundation (Phase 1) — Migration 014
+# ---------------------------------------------------------------------------
+
+class BrokerAutomationEvent(Base):
+    """Durable transactional event store for Broker Automation workflows."""
+
+    __tablename__ = "broker_automation_events"
+    __table_args__ = (
+        Index("ix_bae_status_next_lease", "status", "next_attempt_at", "lease_expires_at"),
+        Index("ix_bae_broker_status", "broker_id", "status"),
+        Index("ix_bae_owner_status", "owner_id", "status"),
+        Index("ix_bae_event_type_status", "event_type", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="broker", nullable=False)
+    listing_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    enquiry_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    offer_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    deal_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    actor_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    source: Mapped[str] = mapped_column(String(80), default="api", nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # pending | processing | completed | failed | retry_scheduled | dead_letter
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    locked_by: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    locked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class BrokerAutomationRun(Base):
+    """Persistent per-handler execution attempt history and metadata for Broker Automation."""
+
+    __tablename__ = "broker_automation_runs"
+    __table_args__ = (
+        UniqueConstraint("event_id", "handler_name", "attempt_number", name="uq_bar_event_handler_attempt"),
+        Index("ix_bar_broker_status", "broker_id", "status"),
+        Index("ix_bar_owner_status", "owner_id", "status"),
+        Index("ix_bar_event_status", "event_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("broker_automation_events.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="broker", nullable=False)
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # pending | processing | completed | failed | retry_scheduled | dead_letter
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    execution_metadata_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 & Phase 6 — Viewing Scheduler & Follow-up Manager — Migration 015
+# ---------------------------------------------------------------------------
+
+
+class PropertyViewing(Base):
+    """Broker-coordinated property viewing request, slot & confirmation lifecycle."""
+
+    __tablename__ = "property_viewings"
+    __table_args__ = (
+        Index("ix_pv_broker_status", "broker_id", "status"),
+        Index("ix_pv_property_start", "property_id", "scheduled_start_at"),
+        Index("ix_pv_owner_status", "owner_id", "status"),
+        Index("ix_pv_handler_role", "handler_role", "status"),
+        Index("ix_pv_client_ref", "client_reference"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    listing_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    enquiry_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_enquiries.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="broker", nullable=False)
+    client_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    client_reference: Mapped[str] = mapped_column(String(120), nullable=False)
+    viewing_mode: Mapped[str] = mapped_column(String(20), default="IN_PERSON", nullable=False)  # IN_PERSON | VIRTUAL
+    timezone_name: Mapped[str] = mapped_column(String(64), default="Asia/Dubai", nullable=False)
+
+    preferred_date_str: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    preferred_time_str: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    alternative_date_str: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    alternative_time_str: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    scheduled_start_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    scheduled_end_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    duration_minutes: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    buffer_minutes: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+
+    client_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # REQUESTED | CHECKING_AVAILABILITY | AWAITING_BROKER_CONFIRMATION | AWAITING_OWNER_CONFIRMATION |
+    # CONFIRMED | RESCHEDULE_REQUESTED | CANCELLED | COMPLETED | NO_SHOW | FAILED
+    status: Mapped[str] = mapped_column(String(36), default="REQUESTED", nullable=False, index=True)
+    availability_status: Mapped[str] = mapped_column(String(32), default="NEEDS_CONFIRMATION", nullable=False)
+    requires_owner_confirmation: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    broker_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    owner_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    confirmed_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    rejection_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    cancellation_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(160), unique=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class ViewingConfirmation(Base):
+    """Per-participant confirmation state (broker / owner) for a PropertyViewing."""
+
+    __tablename__ = "viewing_confirmations"
+    __table_args__ = (
+        UniqueConstraint("viewing_id", "participant_role", name="uq_vc_viewing_role"),
+        Index("ix_vc_participant", "participant_user_id", "decision"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    viewing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_viewings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    participant_role: Mapped[str] = mapped_column(String(20), nullable=False)  # broker | owner
+    participant_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    decision: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)  # pending | confirmed | rejected
+    comment: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    responded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class ViewingCalendarEvent(Base):
+    """Internal + external calendar adapter synchronization record for a confirmed viewing."""
+
+    __tablename__ = "viewing_calendar_events"
+    __table_args__ = (
+        UniqueConstraint("viewing_id", name="uq_vce_viewing_id"),
+        UniqueConstraint("idempotency_key", name="uq_vce_idempotency_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    viewing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_viewings.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), default="internal", nullable=False)  # internal | google | outlook
+    external_event_id: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
+    # internal_only | synced | pending_provider_config | cancelled | failed
+    integration_status: Mapped[str] = mapped_column(String(36), default="internal_only", nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    event_title: Mapped[str] = mapped_column(String(240), nullable=False)
+    start_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    end_at_utc: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    timezone_name: Mapped[str] = mapped_column(String(64), default="Asia/Dubai", nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class ViewingReminder(Base):
+    """Durable scheduled reminders (e.g. 24h / 2h before) for confirmed viewings."""
+
+    __tablename__ = "viewing_reminders"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_vr_idempotency_key"),
+        Index("ix_vr_due_status", "delivery_status", "scheduled_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    viewing_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("property_viewings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    recipient_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    recipient_role: Mapped[str] = mapped_column(String(20), nullable=False)  # broker | owner | client
+    reminder_type: Mapped[str] = mapped_column(String(24), nullable=False)  # 24h_before | 2h_before | custom
+    channel: Mapped[str] = mapped_column(String(24), default="in_app", nullable=False)  # in_app | email | sms
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    # pending | processing | delivered | failed | retry_scheduled | cancelled
+    delivery_status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    last_attempted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    failure_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class BrokerFollowupTask(Base):
+    """Persistent broker follow-up tasks generated manually, by events, or by overdue scan."""
+
+    __tablename__ = "broker_followup_tasks"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_bft_idempotency_key"),
+        Index("ix_bft_broker_status_due", "broker_id", "status", "due_at"),
+        Index("ix_bft_owner_status_due", "owner_id", "status", "due_at"),
+        Index("ix_bft_handler_role", "handler_role", "status"),
+        Index("ix_bft_enquiry_status", "enquiry_id", "status"),
+        Index("ix_bft_viewing_status", "viewing_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="broker", nullable=False)
+    property_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    enquiry_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_enquiries.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    viewing_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_viewings.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    client_reference: Mapped[str] = mapped_column(String(120), nullable=False)
+    # NEW_ENQUIRY_RESPONSE | LEAD_FOLLOWUP | CLIENT_INFORMATION_REQUIRED | VIEWING_CONFIRMATION |
+    # VIEWING_RESCHEDULE | VIEWING_REMINDER | CLIENT_REENGAGEMENT | GENERAL_BROKER_FOLLOWUP
+    task_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    priority: Mapped[str] = mapped_column(String(24), default="MEDIUM", nullable=False)  # HIGH | MEDIUM | LOW
+    # PENDING | IN_PROGRESS | COMPLETED | DISMISSED | OVERDUE | CANCELLED
+    status: Mapped[str] = mapped_column(String(24), default="PENDING", nullable=False, index=True)
+    due_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    timezone_name: Mapped[str] = mapped_column(String(64), default="Asia/Dubai", nullable=False)
+    assigned_to: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    last_contact_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completion_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    dismissal_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    suggested_message_draft: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    suggested_message_category: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # none | ai_generated | fallback_template | unavailable
+    suggested_message_status: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    source_event_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("broker_automation_events.id", ondelete="SET NULL"), nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class BrokerFollowupReminder(Base):
+    """Durable reminder schedule attached to a BrokerFollowupTask."""
+
+    __tablename__ = "broker_followup_reminders"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_bfr_idempotency_key"),
+        Index("ix_bfr_due_status", "delivery_status", "scheduled_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("broker_followup_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="broker", nullable=False)
+    recipient_user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    channel: Mapped[str] = mapped_column(String(24), default="in_app", nullable=False)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    # pending | processing | delivered | failed | retry_scheduled | cancelled
+    delivery_status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    last_attempted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    failure_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class MarketplaceAIInsight(Base):
+    """Persisted grounded AI Lead / Listing / Trust insights shared across Owner & Broker portals."""
+
+    __tablename__ = "marketplace_ai_insights"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_mai_idempotency_key"),
+        Index("ix_mai_prop_type", "property_id", "insight_type"),
+        Index("ix_mai_enquiry", "enquiry_id"),
+        Index("ix_mai_listing", "listing_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), nullable=False
+    )
+    listing_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_listings.id", ondelete="SET NULL"), nullable=True
+    )
+    enquiry_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("property_enquiries.id", ondelete="SET NULL"), nullable=True
+    )
+    verification_run_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    broker_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    handler_role: Mapped[str] = mapped_column(String(20), default="owner", nullable=False)
+    insight_type: Mapped[str] = mapped_column(String(40), nullable=False)  # lead_intelligence | listing_intelligence | property_trust
+    status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
+    summary_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    idempotency_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+
+
+

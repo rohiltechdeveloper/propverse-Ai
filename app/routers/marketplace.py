@@ -10,8 +10,10 @@ Completes backend coverage across all 5 roles (no Super Admin dependency):
 from __future__ import annotations
 
 from datetime import date
+import logging
 import secrets
 from typing import Any, Dict, List, Literal, Optional
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
@@ -26,6 +28,7 @@ from app.owner_manager_deps import (
     get_or_create_notification_prefs,
     get_or_create_portal_profile,
     get_portal_user,
+    lock_property_row,
     paginate_items,
     require_canonical_roles,
     sync_role_table,
@@ -42,8 +45,58 @@ from app.owner_manager_models import (
     utc_now,
 )
 from app.security import hash_password
+from app.services.broker_events import BrokerEventDispatcher
+from app.services.followup_manager import cancel_followups_for_client_property
+from app.services.marketplace_actor import (
+    handle_assignment_activated,
+    handle_assignment_ended,
+    resolve_marketplace_handler,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["Marketplace, Broker & User"])
+
+
+def _dispatch_marketplace_event_safe(db: Session, event_payload: dict[str, Any], *, commit: bool = False) -> None:
+    try:
+        BrokerEventDispatcher.dispatch(db, event_payload, actor_user=None, commit=commit)
+    except Exception as exc:
+        logger.warning(
+            "Marketplace event dispatch skipped event_type=%s err=%s",
+            event_payload.get("event_type"),
+            exc,
+        )
+
+
+def _supersede_active_brokers(
+    db: Session,
+    *,
+    property_id: int,
+    new_broker_id: int,
+    owner_id: Optional[int],
+    exclude_assignment_id: Optional[int] = None,
+) -> None:
+    """Close any prior active BrokerAssignment on `property_id` cleanly before activating another."""
+    q = db.query(BrokerAssignment).filter(
+        BrokerAssignment.property_id == property_id,
+        BrokerAssignment.status == "active",
+    )
+    if exclude_assignment_id is not None:
+        q = q.filter(BrokerAssignment.id != exclude_assignment_id)
+    prior_rows = q.all()
+    now = utc_now()
+    for prev in prior_rows:
+        prev_broker_id = prev.broker_id
+        prev.status = "ended"
+        prev.ended_at = now
+        prev.end_reason = f"Superseded by new broker assignment (broker #{new_broker_id})."
+        db.flush()
+        handle_assignment_ended(
+            db,
+            property_id=property_id,
+            previous_broker_id=prev_broker_id,
+            owner_id=owner_id,
+        )
 
 
 # ---------- Schemas ----------
@@ -324,6 +377,20 @@ def create_listing(
         published_at=utc_now() if data.publish_now else None,
     )
     db.add(row)
+    db.flush()
+    if data.publish_now:
+        _dispatch_marketplace_event_safe(
+            db,
+            {
+                "event_type": "property_listing.updated",
+                "idempotency_key": f"listing-upd:{row.id}:{uuid.uuid4().hex[:10]}",
+                "property_id": row.property_id,
+                "listing_id": row.id,
+                "source": "marketplace_api",
+                "payload": {"property_id": row.property_id, "listing_id": row.id, "status": row.status},
+            },
+            commit=False,
+        )
     db.commit()
     db.refresh(row)
     return _serialize_listing(db, row)
@@ -366,6 +433,20 @@ def update_listing(
             setattr(row, field, val)
     if data.status == "active" and row.published_at is None:
         row.published_at = utc_now()
+    db.flush()
+    if row.status == "active":
+        _dispatch_marketplace_event_safe(
+            db,
+            {
+                "event_type": "property_listing.updated",
+                "idempotency_key": f"listing-upd:{row.id}:{uuid.uuid4().hex[:10]}",
+                "property_id": row.property_id,
+                "listing_id": row.id,
+                "source": "marketplace_api",
+                "payload": {"property_id": row.property_id, "listing_id": row.id, "status": row.status},
+            },
+            commit=False,
+        )
     db.commit()
     db.refresh(row)
     return _serialize_listing(db, row)
@@ -384,6 +465,19 @@ def publish_listing(
         raise HTTPException(403, "Only the listing owner can publish")
     row.status = "active"
     row.published_at = utc_now()
+    db.flush()
+    _dispatch_marketplace_event_safe(
+        db,
+        {
+            "event_type": "property_listing.updated",
+            "idempotency_key": f"listing-upd:{row.id}:{uuid.uuid4().hex[:10]}",
+            "property_id": row.property_id,
+            "listing_id": row.id,
+            "source": "marketplace_api",
+            "payload": {"property_id": row.property_id, "listing_id": row.id, "status": row.status},
+        },
+        commit=False,
+    )
     db.commit()
     db.refresh(row)
     return _serialize_listing(db, row)
@@ -503,16 +597,45 @@ def assign_broker_to_property(
     if not broker or canonical_role(broker.role) != "broker":
         raise HTTPException(400, "Target user must have broker role")
 
+    lock_property_row(db, prop.id)
+    eff_owner_id = prop.owner_id or user.id
+    _supersede_active_brokers(
+        db,
+        property_id=prop.id,
+        new_broker_id=broker.id,
+        owner_id=eff_owner_id,
+    )
+
     ba = BrokerAssignment(
         property_id=prop.id,
         listing_id=data.listing_id,
-        owner_id=prop.owner_id or user.id,
+        owner_id=eff_owner_id,
         broker_id=broker.id,
         status="active",
         mandate_notes=(data.mandate_notes or "").strip() or None,
     )
     db.add(ba)
     db.flush()
+    handle_assignment_activated(
+        db,
+        property_id=prop.id,
+        broker_id=broker.id,
+        owner_id=ba.owner_id,
+    )
+    _dispatch_marketplace_event_safe(
+        db,
+        {
+            "event_type": "broker_assignment.activated",
+            "idempotency_key": f"ba-act:{ba.id}",
+            "property_id": prop.id,
+            "assignment_id": ba.id,
+            "broker_id": broker.id,
+            "listing_id": data.listing_id,
+            "source": "marketplace_api",
+            "payload": {"property_id": prop.id, "assignment_id": ba.id, "broker_id": broker.id},
+        },
+        commit=False,
+    )
     create_notification(
         db,
         user_id=broker.id,
@@ -562,8 +685,39 @@ def respond_broker_assignment(
         raise HTTPException(403, "You can only respond to your own invitations")
     if row.status != "invited":
         raise HTTPException(409, "Only pending invitations can be accepted or declined")
+    if data.status == "active":
+        lock_property_row(db, row.property_id)
+        _supersede_active_brokers(
+            db,
+            property_id=row.property_id,
+            new_broker_id=row.broker_id,
+            owner_id=row.owner_id,
+            exclude_assignment_id=row.id,
+        )
     row.status = data.status
     row.responded_at = utc_now()
+    db.flush()
+    if data.status == "active":
+        handle_assignment_activated(
+            db,
+            property_id=row.property_id,
+            broker_id=row.broker_id,
+            owner_id=row.owner_id,
+        )
+        _dispatch_marketplace_event_safe(
+            db,
+            {
+                "event_type": "broker_assignment.activated",
+                "idempotency_key": f"ba-act:{row.id}",
+                "property_id": row.property_id,
+                "assignment_id": row.id,
+                "broker_id": row.broker_id,
+                "listing_id": row.listing_id,
+                "source": "marketplace_api",
+                "payload": {"property_id": row.property_id, "assignment_id": row.id, "broker_id": row.broker_id},
+            },
+            commit=False,
+        )
     create_notification(
         db,
         user_id=row.owner_id,
@@ -590,9 +744,19 @@ def end_broker_assignment(
         raise HTTPException(404, "Broker assignment not found")
     if canonical_role(user.role) == "property_owner" and row.owner_id != user.id:
         raise HTTPException(403, "Only the owner can end this broker assignment")
+    was_active = row.status == "active"
+    prev_broker_id = row.broker_id
     row.status = data.status
     row.ended_at = utc_now()
     row.end_reason = (data.end_reason or "").strip() or None
+    db.flush()
+    if was_active:
+        handle_assignment_ended(
+            db,
+            property_id=row.property_id,
+            previous_broker_id=prev_broker_id,
+            owner_id=row.owner_id,
+        )
     db.commit()
     db.refresh(row)
     return _serialize_ba(db, row)
@@ -699,17 +863,13 @@ def create_enquiry(
     listing = db.get(PropertyListing, listing_id)
     if not listing or listing.status != "active":
         raise HTTPException(404, "Active listing not found")
-    active_ba = (
-        db.query(BrokerAssignment)
-        .filter(BrokerAssignment.property_id == listing.property_id, BrokerAssignment.status == "active")
-        .order_by(BrokerAssignment.assigned_at.desc())
-        .first()
-    )
+    ctx = resolve_marketplace_handler(db, listing.property_id, raise_http_on_missing=False)
+    assigned_broker_id = ctx.broker_id if (ctx and ctx.handler_role == "broker") else None
     row = PropertyEnquiry(
         listing_id=listing.id,
         property_id=listing.property_id,
         owner_id=listing.owner_id,
-        broker_id=active_ba.broker_id if active_ba else None,
+        broker_id=assigned_broker_id,
         user_id=user.id,
         enquiry_type=data.enquiry_type,
         message=data.message.strip(),
@@ -727,15 +887,56 @@ def create_enquiry(
         entity_type="enquiry",
         entity_id=row.id,
     )
-    if active_ba:
+    if assigned_broker_id is not None:
         create_notification(
             db,
-            user_id=active_ba.broker_id,
+            user_id=assigned_broker_id,
             title=f"New lead: {listing.title}",
             message=f"{user.name} sent a {data.enquiry_type} enquiry.",
             notif_type="info",
             entity_type="enquiry",
             entity_id=row.id,
+        )
+    _dispatch_marketplace_event_safe(
+        db,
+        {
+            "event_type": "enquiry.created",
+            "idempotency_key": f"enq-created:{row.id}",
+            "property_id": listing.property_id,
+            "listing_id": listing.id,
+            "enquiry_id": row.id,
+            "source": "marketplace_api",
+            "payload": {
+                "enquiry_id": row.id,
+                "listing_id": listing.id,
+                "property_id": listing.property_id,
+                "enquiry_type": row.enquiry_type,
+                "preferred_date": row.preferred_date.isoformat() if row.preferred_date else None,
+            },
+        },
+        commit=False,
+    )
+    if data.enquiry_type == "viewing":
+        _dispatch_marketplace_event_safe(
+            db,
+            {
+                "event_type": "viewing.requested",
+                "idempotency_key": f"view-req:enq:{row.id}",
+                "property_id": listing.property_id,
+                "listing_id": listing.id,
+                "enquiry_id": row.id,
+                "source": "marketplace_api",
+                "payload": {
+                    "property_id": listing.property_id,
+                    "listing_id": listing.id,
+                    "enquiry_id": row.id,
+                    "client_user_id": user.id,
+                    "client_reference": f"user-{user.id}",
+                    "preferred_date": row.preferred_date.isoformat() if row.preferred_date else None,
+                    "client_notes": row.message[:500],
+                },
+            },
+            commit=False,
         )
     db.commit()
     db.refresh(row)
@@ -895,6 +1096,32 @@ def accept_offer(
     )
     db.add(deal)
     db.flush()
+    cancel_followups_for_client_property(
+        db,
+        property_id=row.property_id,
+        buyer_user_id=row.buyer_user_id,
+        reason=f"Offer #{row.id} accepted; Deal #{deal.id} initiated.",
+        commit=False,
+    )
+    _dispatch_marketplace_event_safe(
+        db,
+        {
+            "event_type": "transaction.confirmed",
+            "idempotency_key": f"deal-conf:{deal.id}",
+            "property_id": deal.property_id,
+            "listing_id": deal.listing_id,
+            "offer_id": row.id,
+            "deal_id": deal.id,
+            "source": "marketplace_api",
+            "payload": {
+                "deal_id": deal.id,
+                "offer_id": row.id,
+                "listing_id": deal.listing_id,
+                "property_id": deal.property_id,
+            },
+        },
+        commit=False,
+    )
     create_notification(
         db,
         user_id=row.buyer_user_id,
@@ -907,7 +1134,20 @@ def accept_offer(
     db.commit()
     db.refresh(row)
     db.refresh(deal)
-    return {"offer": _serialize_offer(db, row), "deal": _serialize_deal(db, deal)}
+    from app.services.transaction_service import create_transaction_from_offer, serialize_transaction
+
+    tx, _ = create_transaction_from_offer(
+        db,
+        offer_id=row.id,
+        actor_user=user,
+        deal_id=deal.id,
+        auto_confirm_owner=True,
+    )
+    return {
+        "offer": _serialize_offer(db, row),
+        "deal": _serialize_deal(db, deal),
+        "transaction": serialize_transaction(db, tx),
+    }
 
 
 @router.post("/offers/{offer_id}/counter")

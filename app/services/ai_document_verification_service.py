@@ -516,6 +516,69 @@ def _persist_verification_run_state(
     run_row.is_resuming = False
     db.commit()
 
+    # Emit legal_verification.updated (and property_listing.updated if active listing exists)
+    try:
+        from app.owner_manager_models import PropertyListing
+        from app.services.broker_events import BrokerEventDispatcher
+
+        BrokerEventDispatcher.dispatch(
+            db,
+            {
+                "event_type": "legal_verification.updated",
+                "idempotency_key": (
+                    f"legal-verif:{run_row.property_id}:{run_row.verification_id}:"
+                    f"{run_row.workflow_status}:{uuid.uuid4().hex[:8]}"
+                ),
+                "property_id": run_row.property_id,
+                "source": "document_verification",
+                "payload": {
+                    "property_id": run_row.property_id,
+                    "verification_run_id": run_row.verification_id,
+                    "workflow_status": run_row.workflow_status,
+                    "publication_decision": run_row.publication_decision,
+                    "publication_status": run_row.publication_status,
+                },
+            },
+            actor_user=None,
+            commit=True,
+        )
+        if run_row.publication_decision == "auto_publish" or run_row.publication_status == "published":
+            active_listing = (
+                db.query(PropertyListing)
+                .filter(
+                    PropertyListing.property_id == run_row.property_id,
+                    PropertyListing.status == "active",
+                )
+                .order_by(PropertyListing.id.desc())
+                .first()
+            )
+            if active_listing is not None:
+                BrokerEventDispatcher.dispatch(
+                    db,
+                    {
+                        "event_type": "property_listing.updated",
+                        "idempotency_key": (
+                            f"pub-listing-upd:{active_listing.id}:{uuid.uuid4().hex[:8]}"
+                        ),
+                        "property_id": run_row.property_id,
+                        "listing_id": active_listing.id,
+                        "source": "document_verification",
+                        "payload": {
+                            "property_id": run_row.property_id,
+                            "listing_id": active_listing.id,
+                            "publication_status": run_row.publication_status,
+                        },
+                    },
+                    actor_user=None,
+                    commit=True,
+                )
+    except Exception as exc:
+        logger.warning(
+            "Verification automation event dispatch failed property_id=%s err=%s",
+            run_row.property_id,
+            exc,
+        )
+
 
 def evaluate_property_verification_and_publication(
     db: Session,

@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS `repair_completion_submissions` (
   `status` VARCHAR(32) NOT NULL DEFAULT 'pending_verification',
   `active_pending_lock` INT GENERATED ALWAYS AS (
     CASE WHEN `status` = 'pending_verification' THEN `repair_job_id` ELSE NULL END
-  ) STORED,
+  ) VIRTUAL,
   `submitted_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `reviewed_at` DATETIME NULL,
   PRIMARY KEY (`id`),

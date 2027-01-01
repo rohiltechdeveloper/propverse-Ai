@@ -1,0 +1,83 @@
+-- ============================================================================
+-- PROPVERSE AI — Migration 014: Broker Automation Foundation (Phase 1)
+-- ============================================================================
+-- Additive MySQL 8.0 InnoDB migration creating durable transactional outbox
+-- events and per-handler execution tracking tables for Broker Automation.
+-- Do NOT execute against live MySQL without explicit operator approval.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS `broker_automation_events` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `event_type` VARCHAR(80) NOT NULL,
+  `idempotency_key` VARCHAR(160) NOT NULL,
+  `property_id` INT NULL,
+  `broker_id` INT NULL,
+  `listing_id` INT NULL,
+  `enquiry_id` INT NULL,
+  `offer_id` INT NULL,
+  `deal_id` INT NULL,
+  `actor_user_id` INT NULL,
+  `source` VARCHAR(80) NOT NULL DEFAULT 'api',
+  `payload_json` JSON NOT NULL,
+  `status` VARCHAR(24) NOT NULL DEFAULT 'pending',
+  `attempts` INT NOT NULL DEFAULT 0,
+  `max_attempts` INT NOT NULL DEFAULT 5,
+  `next_attempt_at` DATETIME NULL,
+  `locked_by` VARCHAR(120) NULL,
+  `locked_at` DATETIME NULL,
+  `lease_expires_at` DATETIME NULL,
+  `last_error` TEXT NULL,
+  `processed_at` DATETIME NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_bae_idempotency_key` (`idempotency_key`),
+  KEY `ix_bae_event_type` (`event_type`),
+  KEY `ix_bae_property_id` (`property_id`),
+  KEY `ix_bae_broker_id` (`broker_id`),
+  KEY `ix_bae_listing_id` (`listing_id`),
+  KEY `ix_bae_enquiry_id` (`enquiry_id`),
+  KEY `ix_bae_offer_id` (`offer_id`),
+  KEY `ix_bae_deal_id` (`deal_id`),
+  KEY `ix_bae_status` (`status`),
+  KEY `ix_bae_next_attempt_at` (`next_attempt_at`),
+  KEY `ix_bae_lease_expires_at` (`lease_expires_at`),
+  KEY `ix_bae_status_next_lease` (`status`, `next_attempt_at`, `lease_expires_at`),
+  KEY `ix_bae_broker_status` (`broker_id`, `status`),
+  KEY `ix_bae_event_type_status` (`event_type`, `status`),
+  CONSTRAINT `fk_bae_property` FOREIGN KEY (`property_id`) REFERENCES `properties` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_bae_broker` FOREIGN KEY (`broker_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_bae_actor` FOREIGN KEY (`actor_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `broker_automation_runs` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `event_id` INT NOT NULL,
+  `broker_id` INT NULL,
+  `property_id` INT NULL,
+  `handler_name` VARCHAR(120) NOT NULL,
+  `attempt_number` INT NOT NULL DEFAULT 1,
+  `status` VARCHAR(24) NOT NULL DEFAULT 'pending',
+  `idempotency_key` VARCHAR(200) NOT NULL,
+  `worker_id` VARCHAR(120) NULL,
+  `started_at` DATETIME NULL,
+  `completed_at` DATETIME NULL,
+  `error_code` VARCHAR(80) NULL,
+  `error_message` TEXT NULL,
+  `execution_metadata_json` JSON NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_bar_event_handler_attempt` (`event_id`, `handler_name`, `attempt_number`),
+  KEY `ix_bar_event_id` (`event_id`),
+  KEY `ix_bar_broker_id` (`broker_id`),
+  KEY `ix_bar_property_id` (`property_id`),
+  KEY `ix_bar_handler_name` (`handler_name`),
+  KEY `ix_bar_status` (`status`),
+  KEY `ix_bar_idempotency_key` (`idempotency_key`),
+  KEY `ix_bar_broker_status` (`broker_id`, `status`),
+  KEY `ix_bar_event_status` (`event_id`, `status`),
+  CONSTRAINT `fk_bar_event` FOREIGN KEY (`event_id`) REFERENCES `broker_automation_events` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_bar_broker` FOREIGN KEY (`broker_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_bar_property` FOREIGN KEY (`property_id`) REFERENCES `properties` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

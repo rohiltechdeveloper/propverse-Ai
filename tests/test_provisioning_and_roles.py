@@ -100,19 +100,22 @@ class TestSuperAdminBootstrap:
 
 
 class TestRoleMappingsAndSuperAdminAuth:
-    """Tests verifying the 5 application roles, backend extra roles, JWT claims, and RBAC."""
+    """Tests verifying active 5 application roles, legacy enum compatibility, JWT claims, and RBAC."""
 
     def test_role_enum_contains_five_application_roles_plus_admin_and_agent(self) -> None:
-        expected = {
-            "tenant",
+        from app.owner_manager_deps import CANONICAL_TO_LEGACY_ROLE
+
+        active_app_roles = {
+            "tenant",  # buyer / tenant (`user`)
             "service_provider",
             "owner",
             "manager",
-            "super_admin",
-            "admin",
-            "agent",
+            "broker",
         }
-        assert {r.value for r in Role} == expected
+        legacy_compat_roles = {"super_admin", "admin", "agent"}
+        assert CANONICAL_TO_LEGACY_ROLE["user"] == Role.tenant
+        assert active_app_roles.issubset({r.value for r in Role})
+        assert {r.value for r in Role} == active_app_roles | legacy_compat_roles
 
     def test_super_admin_login_jwt_me_staff_access_and_rbac_boundaries(
         self, client, db_session, seeded_data

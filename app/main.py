@@ -67,6 +67,9 @@ app.include_router(phase8_manager.router)
 app.include_router(passport_reports.router)
 app.include_router(photo_ai.router)
 app.include_router(push.router)
+from app.routers import market, user_listings
+app.include_router(user_listings.router)
+app.include_router(market.router)
 push.start()
 
 

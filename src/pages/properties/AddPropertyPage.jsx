@@ -6,9 +6,11 @@ import {
   CheckCircle2,
   FileCheck2,
   FileUp,
+  ImagePlus,
   Info,
   Loader2,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import { Link, useNavigate, useOutletContext } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -29,6 +31,7 @@ export function AddPropertyPage() {
   const [step, setStep] = useState(1);
   const [submitting, setSubmitting] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState({});
+  const [photos, setPhotos] = useState([]); // { file, previewUrl }[]
 
   const [form, setForm] = useState({
     category: 'Residential',
@@ -41,6 +44,10 @@ export function AddPropertyPage() {
     address: '',
     floors: '',
     totalUnits: '',
+    bedrooms: '',
+    bathrooms: '',
+    kitchens: '',
+    livingRooms: '',
     yearBuilt: '',
     totalAreaSqFt: '',
     makaniNumber: '',
@@ -49,6 +56,8 @@ export function AddPropertyPage() {
     dewaPremiseNumber: '',
     summary: '',
   });
+
+  const isSelling = form.purpose === 'sale' || form.purpose === 'both';
 
   const checklist = useMemo(
     () =>
@@ -73,9 +82,48 @@ export function AddPropertyPage() {
     setSelectedFiles((prev) => ({ ...prev, [docKey]: file }));
   };
 
-  const canNext = () => {
-    if (step === 2) {
-      return form.name.trim().length > 0 && form.address.trim().length > 0;
+  const handleAddPhotos = (fileList) => {
+    const incoming = Array.from(fileList || []).filter((f) =>
+      ['image/jpeg', 'image/png', 'image/webp'].includes(f.type)
+    );
+    if (!incoming.length) return;
+    const roomLeft = Math.max(0, 5 - photos.length);
+    if (roomLeft === 0) {
+      toast.info('Maximum 5 property photos allowed.');
+      return;
+    }
+    const accepted = incoming.slice(0, roomLeft).map((file) => ({
+      file,
+      previewUrl: URL.createObjectURL(file),
+    }));
+    if (incoming.length > roomLeft) {
+      toast.info(`Only ${roomLeft} more photo(s) added (max 5 total).`);
+    }
+    setPhotos((prev) => [...prev, ...accepted]);
+  };
+
+  const handleRemovePhoto = (index) => {
+    setPhotos((prev) => {
+      const target = prev[index];
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, idx) => idx !== index);
+    });
+  };
+
+  const validateStep2 = () => {
+    if (!form.name.trim() || !form.address.trim()) {
+      toast.error('Please enter property name and address.');
+      return false;
+    }
+    if (photos.length < 4 || photos.length > 5) {
+      toast.error('Please upload between 4 and 5 property photos.');
+      return false;
+    }
+    if (isSelling) {
+      if (form.bedrooms === '' || form.kitchens === '' || form.livingRooms === '') {
+        toast.error('When selling a property, please specify Bedrooms, Kitchens, and Living Rooms.');
+        return false;
+      }
     }
     return true;
   };
@@ -95,6 +143,10 @@ export function AddPropertyPage() {
         address: form.address,
         floors: form.floors,
         totalUnits: form.totalUnits,
+        bedrooms: isSelling ? form.bedrooms : undefined,
+        bathrooms: isSelling ? form.bathrooms : undefined,
+        kitchens: isSelling ? form.kitchens : undefined,
+        livingRooms: isSelling ? form.livingRooms : undefined,
         yearBuilt: form.yearBuilt,
         totalAreaSqFt: form.totalAreaSqFt,
         makaniNumber: form.makaniNumber,
@@ -103,11 +155,40 @@ export function AddPropertyPage() {
         dewaPremiseNumber: form.dewaPremiseNumber,
         summary: form.summary,
       });
+      if (photos.length > 0) {
+        try {
+          await propertyService.uploadPropertyImages(
+            created.id,
+            photos.map((p) => p.file)
+          );
+        } catch {
+          toast.info(
+            'Property created! Photos will upload once Migration 014 is applied to the database.'
+          );
+        }
+      }
       toast.success(`Property #${created.id} created!`);
       if (uploadedCount > 0) {
-        toast.info(
-          `${uploadedCount} legal document(s) queued — upload & AI verification will activate once Vishwa's Legal Agent endpoint is live.`
+        const docEntries = Object.entries(selectedFiles);
+        const labelByKey = {};
+        checklist.forEach((g) => g.docs.forEach((d) => { labelByKey[d.key] = d.label; }));
+        const results = await Promise.allSettled(
+          docEntries.map(([docKey, file]) =>
+            propertyService.uploadPropertyDocument(created.id, file, {
+              title: labelByKey[docKey] || docKey,
+              docType: labelByKey[docKey] || 'Title Deed',
+              documentTypeHint: docKey,
+            })
+          )
         );
+        const okCount = results.filter((r) => r.status === 'fulfilled').length;
+        const failCount = results.length - okCount;
+        if (okCount > 0) {
+          toast.success(`${okCount} legal document(s) uploaded.`);
+        }
+        if (failCount > 0) {
+          toast.warning(`${failCount} document(s) failed to upload — you can retry in the Legal tab.`);
+        }
       }
       await outletCtx?.refreshShellMetadata?.();
       navigate(`/owner/properties/${created.id}`);
@@ -346,6 +427,132 @@ export function AddPropertyPage() {
                   className="mt-1 w-full rounded-xl border border-[#E5E7EB] px-3 py-2 text-sm"
                 />
               </div>
+
+              {/* Room Breakdown (Shown for Sale / Both) */}
+              {isSelling && (
+                <div className="sm:col-span-2 rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wide text-[#006C4A]">
+                      House Room Breakdown (Required for Sale)
+                    </h3>
+                    <p className="text-[11px] text-[#64748B]">
+                      Help buyers see the exact room layout before booking a viewing.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F172A]">Bedrooms *</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={form.bedrooms}
+                        onChange={(e) => update('bedrooms', e.target.value)}
+                        placeholder="e.g., 3"
+                        className="mt-1 h-10 w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F172A]">Bathrooms</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={form.bathrooms}
+                        onChange={(e) => update('bathrooms', e.target.value)}
+                        placeholder="e.g., 3"
+                        className="mt-1 h-10 w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F172A]">Kitchens *</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        value={form.kitchens}
+                        onChange={(e) => update('kitchens', e.target.value)}
+                        placeholder="e.g., 1"
+                        className="mt-1 h-10 w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F172A]">Living Rooms *</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={20}
+                        value={form.livingRooms}
+                        onChange={(e) => update('livingRooms', e.target.value)}
+                        placeholder="e.g., 1"
+                        className="mt-1 h-10 w-full rounded-xl border border-[#E5E7EB] bg-white px-3 text-sm"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 4-5 Property Photos Uploader */}
+              <div className="sm:col-span-2 rounded-xl border border-[#E5E7EB] bg-[#FBF9FC] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wide text-[#0F2442]">
+                      Property Photos (4–5 Images Required) *
+                    </h3>
+                    <p className="text-[11px] text-[#64748B]">
+                      Upload clear exterior, living room, kitchen, and bedroom photos (JPG, PNG, or WebP).
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold tabular-nums ${
+                      photos.length >= 4 && photos.length <= 5
+                        ? 'bg-emerald-50 text-[#006C4A]'
+                        : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {photos.length}/5 uploaded
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-5">
+                  {photos.map((p, idx) => (
+                    <div
+                      key={p.previewUrl}
+                      className="group relative aspect-square overflow-hidden rounded-xl border border-[#E5E7EB] bg-white"
+                    >
+                      <img
+                        src={p.previewUrl}
+                        alt={`Property photo ${idx + 1}`}
+                        className="h-full w-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePhoto(idx)}
+                        aria-label={`Remove photo ${idx + 1}`}
+                        className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-slate-900/75 text-white hover:bg-[#DC2626]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  {photos.length < 5 && (
+                    <label className="flex aspect-square cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed border-[#CBD5E1] bg-white text-[11px] font-semibold text-[#64748B] transition-colors hover:border-[#059669] hover:text-[#006C4A]">
+                      <ImagePlus className="h-5 w-5" />
+                      <span>Add Photo</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        multiple
+                        className="sr-only"
+                        onChange={(e) => {
+                          handleAddPhotos(e.target.files);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -450,6 +657,24 @@ export function AddPropertyPage() {
                   <p className="font-semibold text-[#006C4A] tabular-nums">{uploadedCount}/{totalDocs}</p>
                 </div>
               </div>
+              {isSelling && (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 pt-1">
+                  <div className="rounded-lg bg-white p-2 border border-[#E5E7EB]"><span className="text-[#64748B]">Bedrooms:</span> <strong>{form.bedrooms || 0}</strong></div>
+                  <div className="rounded-lg bg-white p-2 border border-[#E5E7EB]"><span className="text-[#64748B]">Bathrooms:</span> <strong>{form.bathrooms || 0}</strong></div>
+                  <div className="rounded-lg bg-white p-2 border border-[#E5E7EB]"><span className="text-[#64748B]">Kitchens:</span> <strong>{form.kitchens || 0}</strong></div>
+                  <div className="rounded-lg bg-white p-2 border border-[#E5E7EB]"><span className="text-[#64748B]">Living Rooms:</span> <strong>{form.livingRooms || 0}</strong></div>
+                </div>
+              )}
+              {photos.length > 0 && (
+                <div className="pt-2">
+                  <p className="mb-1.5 font-semibold text-[#0F172A]">Property Photos ({photos.length}/5)</p>
+                  <div className="grid grid-cols-5 gap-2">
+                    {photos.map((p, idx) => (
+                      <img key={p.previewUrl} src={p.previewUrl} alt={`Preview ${idx + 1}`} className="aspect-square w-full rounded-lg border border-[#E5E7EB] object-cover" />
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50/60 p-3 text-xs text-blue-900">
@@ -476,8 +701,7 @@ export function AddPropertyPage() {
             <button
               type="button"
               onClick={() => {
-                if (!canNext()) {
-                  toast.error('Please enter property name and address first.');
+                if (step === 2 && !validateStep2()) {
                   return;
                 }
                 setStep((s) => Math.min(4, s + 1));

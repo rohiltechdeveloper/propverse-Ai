@@ -537,12 +537,24 @@ export function PropertyDetailPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        toast.info(`Document file "${doc.name}" download requires connected object storage endpoint.`)
-                      }
+                      onClick={async () => {
+                        try {
+                          const blob = await propertyService.downloadPropertyDocument(property.id, doc.id);
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = doc.filename || `${doc.name}.pdf`;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          URL.revokeObjectURL(url);
+                        } catch (err) {
+                          toast.error(err?.message || `Unable to download "${doc.name}".`);
+                        }
+                      }}
                       className="rounded-lg border border-[#E2E8F0] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-slate-50"
                     >
-                      Download (Demo)
+                      Download
                     </button>
                   </div>
                 ))}

@@ -60,12 +60,15 @@ apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
     const status = error.response?.status || 0;
+    const isTimeout = error.code === 'ECONNABORTED' || /timeout/i.test(error.message || '');
     const serverMessage =
       error.response?.data?.detail ||
       error.response?.data?.message ||
-      (status === 0
-        ? 'Unable to reach PROPVERSE AI backend server. Ensure FastAPI is running and verify VITE_API_BASE_URL.'
-        : error.message || 'An unexpected API error occurred.');
+      (isTimeout
+        ? 'Request timed out while waiting for the server/AI workflow. Please retry.'
+        : status === 0
+          ? 'Unable to reach PROPVERSE AI backend server. Ensure FastAPI is running and verify VITE_API_BASE_URL.'
+          : error.message || 'An unexpected API error occurred.');
 
     if (status === 401 && typeof onUnauthorizedCallback === 'function') {
       onUnauthorizedCallback();

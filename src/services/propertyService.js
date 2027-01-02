@@ -77,6 +77,10 @@ export const propertyService = {
       title_deed_number: payload.titleDeedNumber?.trim() || undefined,
       master_community: payload.masterCommunity?.trim() || undefined,
       cooling_system: payload.chillerProvider?.trim() || undefined,
+      bedrooms: payload.bedrooms !== undefined && payload.bedrooms !== '' ? Number(payload.bedrooms) : undefined,
+      bathrooms: payload.bathrooms !== undefined && payload.bathrooms !== '' ? Number(payload.bathrooms) : undefined,
+      kitchens: payload.kitchens !== undefined && payload.kitchens !== '' ? Number(payload.kitchens) : undefined,
+      living_rooms: payload.livingRooms !== undefined && payload.livingRooms !== '' ? Number(payload.livingRooms) : undefined,
       dewa_premise_number: payload.dewaPremiseNumber?.trim() || undefined,
       amc_status: payload.amcStatus?.trim() || undefined,
       amc_expiry_date: payload.amcExpiryDate || undefined,
@@ -124,6 +128,117 @@ export const propertyService = {
       unit_id: unitId ? Number(unitId) : null,
       move_in_date: moveInDate || null,
     });
+    return data;
+  },
+
+  async uploadPropertyImages(propertyId, files = []) {
+    if (!files.length) return { uploaded: 0, items: [] };
+    const formData = new FormData();
+    files.forEach((f) => formData.append('files', f));
+    const { data } = await apiClient.post(
+      `/api/v1/properties/${propertyId}/images`,
+      formData,
+      { headers: { 'Content-Type': 'multipart/form-data' } }
+    );
+    return data;
+  },
+
+  async uploadPropertyDocument(
+    propertyId,
+    file,
+    {
+      title,
+      docType = 'Title Deed',
+      documentTypeHint,
+      expiresAt,
+      runVerification = false,
+      verificationScenario = 'property_ownership_verification',
+    } = {}
+  ) {
+    if (!file) {
+      throw new ApiServiceError('Please select a document file to upload.', { status: 422 });
+    }
+    const contentType = file.type || 'application/pdf';
+    const { data } = await apiClient.post(
+      `/api/v1/properties/${propertyId}/documents/upload`,
+      file,
+      {
+        params: {
+          filename: file.name,
+          title: (title || file.name).slice(0, 200),
+          doc_type: String(docType || 'Title Deed').slice(0, 60),
+          document_type_hint: documentTypeHint || undefined,
+          expires_at: expiresAt || undefined,
+          run_verification: Boolean(runVerification),
+          verification_scenario: verificationScenario,
+        },
+        headers: { 'Content-Type': contentType },
+        timeout: 60000,
+      }
+    );
+    return data;
+  },
+
+  async downloadPropertyDocument(propertyId, documentId) {
+    const response = await apiClient.get(
+      `/api/v1/properties/${propertyId}/documents/${documentId}/download`,
+      { responseType: 'blob' }
+    );
+    return response.data;
+  },
+
+  async evaluatePropertyVerification(
+    propertyId,
+    {
+      documentIds = [],
+      verificationScenario = 'property_ownership_verification',
+      threadId,
+      jobId,
+    } = {}
+  ) {
+    const { data } = await apiClient.post(
+      `/api/v1/properties/${propertyId}/verification/evaluate`,
+      {
+        verification_scenario: verificationScenario,
+        document_ids: documentIds.map((id) => Number(id)).filter((n) => Number.isFinite(n) && n > 0),
+        thread_id: threadId || undefined,
+        job_id: jobId || undefined,
+      },
+      { timeout: 240000 }
+    );
+    return data;
+  },
+
+  async getPropertyVerificationRun(propertyId, threadId) {
+    const { data } = await apiClient.get(
+      `/api/v1/properties/${propertyId}/verification/runs/${encodeURIComponent(threadId)}`
+    );
+    return data;
+  },
+
+  async resumePropertyVerification(
+    propertyId,
+    {
+      threadId,
+      jobId,
+      action,
+      decisionNotes = '',
+      findingIds = [],
+      updatedDocumentIds = [],
+    }
+  ) {
+    const { data } = await apiClient.post(
+      `/api/v1/properties/${propertyId}/verification/resume`,
+      {
+        thread_id: threadId,
+        job_id: jobId,
+        action,
+        decision_notes: decisionNotes,
+        finding_ids: findingIds,
+        updated_document_ids: updatedDocumentIds.map((id) => Number(id)).filter((n) => Number.isFinite(n) && n > 0),
+      },
+      { timeout: 240000 }
+    );
     return data;
   },
 };

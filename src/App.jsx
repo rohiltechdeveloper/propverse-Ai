@@ -34,6 +34,9 @@ const ListingsPage = lazy(() =>
 const EnquiriesOffersPage = lazy(() =>
   import('./pages/enquiries/EnquiriesOffersPage').then((m) => ({ default: m.EnquiriesOffersPage }))
 );
+const DealsTransactionsPage = lazy(() =>
+  import('./pages/deals/DealsTransactionsPage').then((m) => ({ default: m.DealsTransactionsPage }))
+);
 const BrokersPage = lazy(() =>
   import('./pages/brokers/BrokersPage').then((m) => ({ default: m.BrokersPage }))
 );
@@ -109,6 +112,7 @@ export function App() {
                 <Route path="properties/:propertyId" element={<PropertyDetailPage />} />
                 <Route path="listings" element={<ListingsPage />} />
                 <Route path="enquiries" element={<EnquiriesOffersPage />} />
+                <Route path="deals" element={<DealsTransactionsPage />} />
                 <Route path="brokers" element={<BrokersPage />} />
                 <Route path="managers" element={<ManagersPage />} />
                 <Route path="complaints" element={<ComplaintsPage />} />

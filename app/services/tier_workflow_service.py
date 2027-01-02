@@ -3468,7 +3468,9 @@ def execute_unified_triage_and_workflow(
 
         if not already_completed:
             if triage.complaint_analysis is not None:
-                locked_booking.service_type = map_ai_to_backend_service_type(triage.complaint_analysis)
+                ai_type = map_ai_to_backend_service_type(triage.complaint_analysis)
+                if ai_type != "general":
+                    locked_booking.service_type = ai_type
             if (
                 triage.tier is not None
                 or triage.emergency_assessment is not None

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
 from PIL import Image, ImageOps
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -220,3 +221,11 @@ def sync(mid: int, db: Session = Depends(get_db), user: User = Depends(get_curre
     out = sync_job(run, mid)
     db.commit()
     return out
+
+@router.get("/photo-ai/jobs/{mid}/{role}")
+def view_photo(mid: int, role: str,
+               db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    job(mid, db, user, technician_only=False)
+    if role not in ROLES or not path_of(mid, role).exists():
+        raise HTTPException(404, "Photo not found")
+    return FileResponse(path_of(mid, role), media_type="image/jpeg")

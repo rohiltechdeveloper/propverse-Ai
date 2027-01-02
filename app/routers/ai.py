@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.service_guess import guess_service_type
 from app.database import get_db
 from app.deps import get_current_user
 from app.models import Lease, MaintenanceRequest, Property, Role, Unit, User
@@ -488,7 +489,7 @@ def triage_complaint(
         title=data.title or _derive_booking_title(data.complaint_text),
         description=data.complaint_text,
         priority="normal",
-        service_type="general",
+        service_type=guess_service_type(data.complaint_text),
         address=resolved_address,
         scheduled_date=data.scheduled_date,
         time_slot=data.time_slot,
@@ -1142,3 +1143,102 @@ def get_booking_visual_inspection(
         _raise_visual_http_error(exc)
 
 
+
+
+@router.get("/bookings/{booking_id}/recommended-technicians")
+def get_recommended_technicians(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Read-only technician suggestions for anyone allowed to view this booking's workflow."""
+    get_workflow_state_for_user(db, booking_id, user)  # 404 / 403 checks
+    booking = db.get(MaintenanceRequest, booking_id)
+    if booking.status in ("completed", "cancelled"):
+        return []
+    prop = db.get(Property, booking.property_id) if booking.property_id else None
+    try:
+        result = recommend_technicians_for_booking(
+            db,
+            booking,
+            extra_row=db.get(JobExtra, booking.id),
+            property_obj=prop,
+        )
+    except TechnicianAgentError as exc:
+        raise HTTPException(status_code=502, detail=_sanitize_error_message(exc))
+    return [
+        {
+            "technician_id": t.technician_id,
+            "name": t.name,
+            "availability": t.availability,
+            "rating": t.rating,
+            "is_rated": t.is_rated,
+            "reason": t.recommendation_reason,
+        }
+        for t in result.recommendations
+    ]
+
+
+@router.post("/bookings/{booking_id}/choose-technician", response_model=WorkflowStateOut)
+def choose_technician(
+    booking_id: int,
+    technician_id: int = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Tenant picks a recommended technician; the job offer moves to that technician."""
+    from app.services import tier_workflow_service as tw
+
+    if user.role != Role.tenant:
+        raise HTTPException(status_code=403, detail="Only the tenant can choose")
+
+    with _booking_mutex(booking_id):
+        booking, extra_row, extra_data, wf, notifications = tw._load_locked_workflow(db, booking_id)
+        if booking.raised_by != user.id:
+            raise HTTPException(status_code=403, detail="This is not your booking")
+        if booking.status != "open" or booking.assigned_to is not None:
+            raise HTTPException(status_code=409, detail="A technician is already assigned")
+        if wf.get("tenant_approval_required") and wf.get("tenant_approval_status") != "approved":
+            raise HTTPException(status_code=409, detail="Please approve the booking first")
+
+        prop = db.get(Property, booking.property_id) if booking.property_id else None
+        result = recommend_technicians_for_booking(
+            db, booking, extra_row=extra_row, property_obj=prop, max_results=5
+        )
+        chosen = next((t for t in result.recommendations if t.technician_id == technician_id), None)
+        if chosen is None:
+            raise HTTPException(status_code=409, detail="This technician is not available")
+
+        offers = wf.setdefault("offers", [])
+        old = next((o for o in offers if int(o["technician_id"]) == technician_id), None)
+        if old is not None and old["status"] not in ("offered", "cancelled"):
+            raise HTTPException(status_code=409, detail="This technician already declined or did not respond")
+
+        for o in offers:
+            if o["status"] == "offered" and int(o["technician_id"]) != technician_id:
+                o["status"] = "cancelled"
+                o["response_reason"] = "Tenant chose another technician"
+
+        if old is None:
+            tw._create_targeted_offer(
+                db, wf, notifications, booking=booking,
+                technician_id=technician_id, technician_name=chosen.name,
+            )
+        else:
+            now = tw._utc_now()
+            old["status"] = "offered"
+            old["expires_at"] = (now + timedelta(minutes=max(1, int(settings.OFFER_TTL_MINUTES)))).isoformat()
+            wf["active_offer_id"] = old["offer_id"]
+            wf["active_offer_technician_id"] = technician_id
+            wf["job_offer_status"] = "offered"
+
+        wf["technician_acceptance_status"] = "pending"
+        wf["no_technician_available"] = False
+        tw.evaluate_repair_authorization_and_finalize(db, booking, wf, notifications, property_obj=prop)
+        extra_data["workflow"] = wf
+        extra_data["notifications"] = notifications
+        extra_row.data = extra_data
+        flag_modified(extra_row, "data")
+        tw._portal_sync_for_booking(db, booking, extra_data, wf, property_obj=prop, actor_user=user)
+        db.commit()
+    return get_workflow_state_for_user(db, booking_id, user)

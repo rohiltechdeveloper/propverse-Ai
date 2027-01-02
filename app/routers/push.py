@@ -32,6 +32,20 @@ _lock = threading.Lock()
 _started = False
 
 
+# service key (as saved in the database) -> name shown in the notification
+WORKERS = {
+    "plumber": "Plumber", "electrician": "Electrician", "ac_technician": "AC Technician",
+    "appliance_repair": "Appliance Technician", "cleaner": "Cleaner", "painter": "Painter",
+    "carpenter": "Carpenter", "pest_control": "Pest Control", "acting_driver": "Driver",
+}
+
+
+def worker(service_type: str | None) -> str:
+    """'Electrician', 'Plumber' ... or '' when the type is still general / unknown."""
+    key = service_type or ""
+    return WORKERS.get(key, "" if key in ("", "general") else key.replace("_", " ").title())
+
+
 class TokenIn(BaseModel):
     token: str
 
@@ -64,15 +78,18 @@ def job_created(mid: int, user: User = Depends(get_current_user)):
     return {"ok": True}  # the watcher below notices new jobs by itself
 
 
-def send(user_id: int, title: str, body: str):
+def send(user_id: int, title: str, body: str, booking_id: int | None = None):
     from firebase_admin import messaging
 
+    # booking_id lets the app open that booking when the notification is tapped
+    data = {"booking_id": str(booking_id)} if booking_id else None
     for token, uid in _tokens().items():
         if uid != user_id:
             continue
         try:
             messaging.send(messaging.Message(
                 notification=messaging.Notification(title=title, body=body),
+                data=data,
                 android=messaging.AndroidConfig(priority="high"),
                 token=token))
             log.info("Push sent to user %s: %s", user_id, title)
@@ -89,31 +106,40 @@ def check(db, seen: dict):
     jobs = db.execute(select(
         MaintenanceRequest.id, MaintenanceRequest.status, MaintenanceRequest.assigned_to,
         MaintenanceRequest.raised_by, MaintenanceRequest.title,
-        MaintenanceRequest.service_type)).all()
+        MaintenanceRequest.service_type, MaintenanceRequest.priority)).all()
     old_jobs = seen.get("jobs", {})
     providers = None
     for j in jobs:
         old = old_jobs.get(j.id)
         if first:
             continue
-        if old is None and j.assigned_to is None and j.status == "open":
+        # A new booking starts as "general"; notify again when AI sets the real service type.
+        if (j.assigned_to is None and j.status == "open"
+                and (old is None or old[2] != j.service_type)):
             if providers is None:
                 providers = db.scalars(select(User).where(
                     User.role == Role.service_provider, User.is_active.is_(True))).all()
             for p in providers:
                 skills = get_provider_db_skills(db, p)
                 if not skills or j.service_type in skills:
-                    out.append((p.id, "New job available", j.title))
+                    out.append((p.id, f"New {worker(j.service_type)} job".replace("New  job", "New job")
+                                + (" (Urgent)" if j.priority == "urgent" else ""),
+                                j.title, j.id))
             continue
-        old_status, old_tech = old or ("open", None)
+        old_status, old_tech = old[:2] if old else ("open", None)
         if j.assigned_to and j.assigned_to != old_tech:
-            out.append((j.assigned_to, "Job assigned to you", j.title))
-            out.append((j.raised_by, "Technician assigned", j.title))
+            who = worker(j.service_type) or "Technician"
+            out.append((j.assigned_to, f"{who} job assigned to you", j.title, j.id))
+            out.append((j.raised_by, f"{who} assigned",
+                        f"A {who.lower()} accepted: {j.title}", j.id))
         if j.status != old_status and j.status in ("in_progress", "completed", "cancelled"):
-            words = {"in_progress": "Work started", "completed": "Job completed",
-                     "cancelled": "Job cancelled"}
-            out.append((j.raised_by, words[j.status], j.title))
-    seen["jobs"] = {j.id: (j.status, j.assigned_to) for j in jobs}
+            words = {"in_progress": ("Work started", f"Work has started: {j.title}"),
+                     "completed": ("Job completed",
+                                   f"{j.title} is done. Tap to pay and rate the service"),
+                     "cancelled": ("Job cancelled", f"Cancelled: {j.title}")}
+            title, text = words[j.status]
+            out.append((j.raised_by, title, text, j.id))
+    seen["jobs"] = {j.id: (j.status, j.assigned_to, j.service_type) for j in jobs}
 
     # In-app notifications (owner, manager ...) also go to the phone.
     if first:

@@ -67,3 +67,7 @@ app.include_router(market.router)
 # create the pv_ (marketplace) tables after market is imported
 from app.database import Base, engine
 Base.metadata.create_all(bind=engine, tables=[t for n, t in Base.metadata.tables.items() if n.startswith('pv_')])
+
+
+from app.routers import extras
+app.include_router(extras.router)

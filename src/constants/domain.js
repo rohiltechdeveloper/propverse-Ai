@@ -185,6 +185,7 @@ export const MANAGER_NAV_SECTIONS = [
       { key: 'properties', label: 'My Properties', path: '/manager/properties', icon: 'Building2' },
       { key: 'units', label: 'Units', path: '/manager/units', icon: 'DoorOpen' },
       { key: 'tenants', label: 'Tenants', path: '/manager/tenants', icon: 'Users' },
+      { key: 'handovers', label: 'Rental Handovers', path: '/manager/handovers', icon: 'DoorOpen' },
     ],
   },
   {

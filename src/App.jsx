@@ -16,6 +16,7 @@ const Properties = lazy(() => import('./pages/manager/Properties').then((m) => (
 const PropertyDetails = lazy(() => import('./pages/manager/PropertyDetails').then((m) => ({ default: m.PropertyDetails })));
 const Units = lazy(() => import('./pages/manager/Units').then((m) => ({ default: m.Units })));
 const Tenants = lazy(() => import('./pages/manager/Tenants').then((m) => ({ default: m.Tenants })));
+const RentalHandovers = lazy(() => import('./pages/manager/RentalHandovers').then((m) => ({ default: m.RentalHandovers })));
 const Complaints = lazy(() => import('./pages/manager/Complaints').then((m) => ({ default: m.Complaints })));
 const ComplaintDetails = lazy(() => import('./pages/manager/ComplaintDetails').then((m) => ({ default: m.ComplaintDetails })));
 const AIAssessment = lazy(() => import('./pages/manager/AIAssessment').then((m) => ({ default: m.AIAssessment })));
@@ -58,6 +59,7 @@ export function App() {
                 <Route path="properties/:propertyId" element={<PropertyDetails />} />
                 <Route path="units" element={<Units />} />
                 <Route path="tenants" element={<Tenants />} />
+                <Route path="handovers" element={<RentalHandovers />} />
                 <Route path="complaints" element={<Complaints />} />
                 <Route path="complaints/:complaintId" element={<ComplaintDetails />} />
                 <Route path="ai-assessment" element={<AIAssessment />} />

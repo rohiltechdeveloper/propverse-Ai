@@ -1,4 +1,5 @@
 import {
+  Activity,
   Briefcase,
   Building2,
   Compass,
@@ -7,6 +8,7 @@ import {
   LogOut,
   MessageSquare,
   Tag,
+  UserCircle,
   Users,
   X,
 } from 'lucide-react';
@@ -15,14 +17,16 @@ import { cn } from '../../utils/formatters';
 
 const BROKER_NAV_ITEMS = [
   { key: 'dashboard', label: 'Dashboard', path: '/broker/dashboard', icon: LayoutDashboard },
-  { key: 'discover', label: 'Discover Properties', path: '/broker/discover', icon: Compass },
-  { key: 'listings', label: 'My Assigned Listings', path: '/broker/listings', icon: Tag },
-  { key: 'clients', label: 'My Clients', path: '/broker/clients', icon: Users },
+  { key: 'discover', label: 'AI Discovery', path: '/broker/discover', icon: Compass },
+  { key: 'listings', label: 'Listings & Photos', path: '/broker/listings', icon: Tag },
+  { key: 'clients', label: 'Clients & Follow-Ups', path: '/broker/clients', icon: Users },
   { key: 'enquiries', label: 'Enquiries & Viewings', path: '/broker/enquiries', icon: MessageSquare },
-  { key: 'deals', label: 'Deal Pipeline', path: '/broker/deals', icon: Handshake },
+  { key: 'deals', label: 'Deals & Transactions', path: '/broker/deals', icon: Handshake },
+  { key: 'automation', label: 'Automation & AI Runs', path: '/broker/automation', icon: Activity },
+  { key: 'profile', label: 'My Profile', path: '/broker/profile', icon: UserCircle },
 ];
 
-function BrokerSidebarInner({ onNavigate, onLogout, showClose, onClose }) {
+function BrokerSidebarInner({ user, onNavigate, onLogout, showClose, onClose }) {
   return (
     <div className="flex h-full flex-col bg-[#0F2442] text-white border-r border-[#000E26]">
       <div className="flex h-16 items-center justify-between border-b border-white/10 px-4">
@@ -79,8 +83,12 @@ function BrokerSidebarInner({ onNavigate, onLogout, showClose, onClose }) {
             <Briefcase className="h-4 w-4" />
           </div>
           <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-semibold text-white">Broker Account</p>
-            <p className="truncate text-[11px] text-emerald-300">Sales & Leasing</p>
+            <p className="truncate text-xs font-semibold text-white">
+              {user?.name || 'Broker Account'}
+            </p>
+            <p className="truncate text-[11px] text-emerald-300">
+              {user?.email || 'Sales & Leasing'}
+            </p>
           </div>
         </div>
         <button
@@ -143,12 +151,12 @@ export function BrokerMobileBottomNav({ onOpenMore }) {
   );
 }
 
-export function BrokerSidebar({ mobileOpen, onCloseMobile, onLogout }) {
+export function BrokerSidebar({ user, mobileOpen, onCloseMobile, onLogout }) {
   return (
     <>
       <aside className="hidden w-64 shrink-0 lg:block">
         <div className="sticky top-0 h-screen">
-          <BrokerSidebarInner onLogout={onLogout} />
+          <BrokerSidebarInner user={user} onLogout={onLogout} />
         </div>
       </aside>
       {mobileOpen && (
@@ -160,6 +168,7 @@ export function BrokerSidebar({ mobileOpen, onCloseMobile, onLogout }) {
           />
           <aside className="relative z-10 h-full w-72 max-w-[85vw]">
             <BrokerSidebarInner
+              user={user}
               showClose
               onClose={onCloseMobile}
               onNavigate={onCloseMobile}

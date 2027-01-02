@@ -2,13 +2,16 @@ import { useState } from 'react';
 import { Menu } from 'lucide-react';
 import { Outlet, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
+import { useAuth } from '../../context/AuthContext';
 import { BrokerMobileBottomNav, BrokerSidebar } from './BrokerSidebar';
 
 export function BrokerLayout() {
+  const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const handleLogout = () => {
+    logout();
     toast.success('Signed out of Broker Workspace');
     navigate('/login', { replace: true });
   };
@@ -16,6 +19,7 @@ export function BrokerLayout() {
   return (
     <div className="flex min-h-screen bg-[#FBF9FC] text-[#0F172A]">
       <BrokerSidebar
+        user={user}
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
         onLogout={handleLogout}

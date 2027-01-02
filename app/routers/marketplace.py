@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from datetime import date
 import logging
+from pathlib import Path
 import secrets
 from typing import Any, Dict, List, Literal, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 
@@ -38,6 +39,7 @@ from app.owner_manager_models import (
     BrokerAssignment,
     Deal,
     PropertyEnquiry,
+    PropertyImage,
     PropertyListing,
     PropertyOffer,
     SavedProperty,
@@ -1298,3 +1300,142 @@ def user_home_summary(
         "offers_count": db.query(PropertyOffer).filter_by(buyer_user_id=user.id).count(),
         "deals_count": db.query(Deal).filter_by(buyer_user_id=user.id).count(),
     }
+
+
+# ---------- Property Gallery Images (4-5 images, Owner or Assigned Broker) ----------
+
+_PROPERTY_IMAGES_DIR = Path("uploads") / "property_images"
+_ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+_MAX_IMAGES_PER_PROPERTY = 5
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB
+
+
+def _assert_owner_or_assigned_broker(db: Session, user: User, property_id: int) -> Property:
+    prop = db.get(Property, property_id)
+    if not prop:
+        raise HTTPException(404, "Property not found")
+    c_role = canonical_role(user.role)
+    if c_role == "super_admin":
+        return prop
+    if c_role == "property_owner" and prop.owner_id == user.id:
+        return prop
+    if c_role == "broker" and prop.id in _broker_property_ids(db, user.id):
+        return prop
+    raise HTTPException(403, "Only the property owner or assigned broker can manage property images")
+
+
+@router.get("/properties/{property_id}/images")
+def list_property_images(
+    property_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_portal_user),
+):
+    prop = db.get(Property, property_id)
+    if not prop:
+        raise HTTPException(404, "Property not found")
+    rows = (
+        db.query(PropertyImage)
+        .filter(PropertyImage.property_id == property_id)
+        .order_by(PropertyImage.sort_order.asc(), PropertyImage.id.asc())
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "property_id": r.property_id,
+                "filename": r.filename,
+                "mime_type": r.mime_type,
+                "size_bytes": r.size_bytes,
+                "sort_order": r.sort_order,
+                "created_at": r.created_at,
+            }
+            for r in rows
+        ],
+        "count": len(rows),
+        "max_allowed": _MAX_IMAGES_PER_PROPERTY,
+    }
+
+
+@router.post("/properties/{property_id}/images", status_code=201)
+async def upload_property_images(
+    property_id: int,
+    files: List[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    """Upload up to 5 gallery photos (JPEG/PNG/WebP) for a property."""
+    _assert_owner_or_assigned_broker(db, user, property_id)
+    existing_count = db.query(PropertyImage).filter_by(property_id=property_id).count()
+    if existing_count + len(files) > _MAX_IMAGES_PER_PROPERTY:
+        raise HTTPException(
+            400,
+            f"Maximum {_MAX_IMAGES_PER_PROPERTY} images allowed per property (currently {existing_count}).",
+        )
+
+    _PROPERTY_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    saved: List[PropertyImage] = []
+    for idx, f in enumerate(files):
+        content_type = (f.content_type or "").lower()
+        if content_type not in _ALLOWED_IMAGE_TYPES:
+            raise HTTPException(415, f"Unsupported image type: {content_type}. Use JPEG, PNG, or WebP.")
+        raw = await f.read()
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise HTTPException(413, f"Image '{f.filename}' exceeds 8 MB limit.")
+        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[content_type]
+        key = f"prop_{property_id}_{uuid.uuid4().hex}{ext}"
+        dest = _PROPERTY_IMAGES_DIR / key
+        dest.write_bytes(raw)
+        rec = PropertyImage(
+            property_id=property_id,
+            uploaded_by_user_id=user.id,
+            filename=(f.filename or key)[:255],
+            storage_key=str(dest),
+            mime_type=content_type,
+            size_bytes=len(raw),
+            sort_order=existing_count + idx,
+        )
+        db.add(rec)
+        saved.append(rec)
+
+    db.commit()
+    for r in saved:
+        db.refresh(r)
+    return {
+        "uploaded": len(saved),
+        "total": existing_count + len(saved),
+        "items": [
+            {
+                "id": r.id,
+                "property_id": r.property_id,
+                "filename": r.filename,
+                "mime_type": r.mime_type,
+                "size_bytes": r.size_bytes,
+                "sort_order": r.sort_order,
+            }
+            for r in saved
+        ],
+    }
+
+
+@router.delete("/properties/{property_id}/images/{image_id}")
+def delete_property_image(
+    property_id: int,
+    image_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_portal_user),
+):
+    _assert_owner_or_assigned_broker(db, user, property_id)
+    rec = db.query(PropertyImage).filter_by(id=image_id, property_id=property_id).first()
+    if not rec:
+        raise HTTPException(404, "Property image not found")
+    try:
+        p = Path(rec.storage_key)
+        if p.exists():
+            p.unlink()
+    except OSError:
+        pass
+    db.delete(rec)
+    db.commit()
+    return {"deleted": True, "id": image_id}
+

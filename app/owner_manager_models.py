@@ -82,6 +82,10 @@ class PropertyDetailMeta(Base):
     title_deed_number: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     master_community: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     cooling_system: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    bedrooms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bathrooms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    kitchens: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    living_rooms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     dewa_premise_number: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     amc_status: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     amc_expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
@@ -1472,5 +1476,24 @@ class MarketplaceAIInsight(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
+
+class PropertyImage(Base):
+    """Gallery photos uploaded by Owner or assigned Broker (4-5 images recommended/max 5)."""
+
+    __tablename__ = "property_images"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    property_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("properties.id", ondelete="CASCADE"), index=True
+    )
+    uploaded_by_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    filename: Mapped[str] = mapped_column(String(255))
+    storage_key: Mapped[str] = mapped_column(String(500))
+    mime_type: Mapped[str] = mapped_column(String(64), default="image/jpeg")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 

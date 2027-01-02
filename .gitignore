@@ -26,3 +26,5 @@ push_data/
 photo_ai_data/
 firebase-key.json
 *.bak
+
+uploads/

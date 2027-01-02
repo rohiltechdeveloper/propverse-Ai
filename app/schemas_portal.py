@@ -100,6 +100,10 @@ class PortalPropertyCreateIn(BaseModel):
     title_deed_number: Optional[str] = Field(default=None, max_length=80)
     master_community: Optional[str] = Field(default=None, max_length=120)
     cooling_system: Optional[str] = Field(default=None, max_length=120)
+    bedrooms: Optional[int] = Field(default=None, ge=0, le=100)
+    bathrooms: Optional[int] = Field(default=None, ge=0, le=100)
+    kitchens: Optional[int] = Field(default=None, ge=0, le=20)
+    living_rooms: Optional[int] = Field(default=None, ge=0, le=20)
     dewa_premise_number: Optional[str] = Field(default=None, max_length=40)
     amc_status: Optional[str] = Field(default=None, max_length=120)
     amc_expiry_date: Optional[date] = None
@@ -130,6 +134,10 @@ class PortalPropertyUpdateIn(BaseModel):
     title_deed_number: Optional[str] = Field(default=None, max_length=80)
     master_community: Optional[str] = Field(default=None, max_length=120)
     cooling_system: Optional[str] = Field(default=None, max_length=120)
+    bedrooms: Optional[int] = Field(default=None, ge=0, le=100)
+    bathrooms: Optional[int] = Field(default=None, ge=0, le=100)
+    kitchens: Optional[int] = Field(default=None, ge=0, le=20)
+    living_rooms: Optional[int] = Field(default=None, ge=0, le=20)
     dewa_premise_number: Optional[str] = Field(default=None, max_length=40)
     amc_status: Optional[str] = Field(default=None, max_length=120)
     amc_expiry_date: Optional[date] = None
